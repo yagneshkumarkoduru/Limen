@@ -4,9 +4,8 @@ Maintained by: Koduru Yagnesh Kumar
 Updated: 2026-09-12
 Status: Software simulation stage. No hardware runs yet.
 
-This file documents every number used in project descriptions, README
-claims, and admissions materials. No claim appears in public without a
-source entry here.
+This file documents every number used in project descriptions and README
+claims. No claim appears in public without a source entry here.
 
 ---
 
