@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software in your work, please cite it as below."
+type: software
+title: "Limen: Threshold-Gated Safety Architecture for Confidence-Coupled Embedded Control"
+version: "0.1.0"
+authors:
+  - family-names: "Koduru"
+    given-names: "Yagnesh Kumar"
+repository-code: "https://github.com/yagneshkumarkoduru/Limen"
+license: "Apache-2.0"
+keywords:
+  - "safety architecture"
+  - "embedded systems"
+  - "real-time systems"
+  - "hardware-software co-design"
+  - "rtl"
