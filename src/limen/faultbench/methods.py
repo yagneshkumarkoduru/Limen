@@ -330,11 +330,12 @@ class LimenV2(Method):
     6. ``health``: the score is multiplied by the usable-channel fraction.
     """
 
-    def __init__(self, detector: bool = True, own_baseline: bool = True, routing: bool = True,
+    def __init__(self, detector: bool = True, own_baseline: bool = False, routing: bool = True,
                  gain_comp: bool = True, fast_halt: bool = True, ema: bool = True, health: bool = True,
-                 hold: int = 2, ema_keep: float = 0.5, penalty: float = 0.2, drop_cut: float = 3.0,
-                 name: str = "limen_v2") -> None:
+                 rail_mask: bool = False, hold: int = 2, ema_keep: float = 0.5, penalty: float = 0.2,
+                 drop_cut: float = 3.0, name: str = "limen_v2") -> None:
         self.detector, self.own_baseline, self.routing = detector, own_baseline, routing
+        self.rail_mask = rail_mask
         self.gain_comp, self.fast_halt, self.ema, self.health = gain_comp, fast_halt, ema, health
         self.hold, self.ema_keep, self.penalty, self.drop_cut = hold, ema_keep, penalty, drop_cut
         self.name = name
@@ -347,7 +348,8 @@ class LimenV2(Method):
         if not self.detector:
             return np.zeros((K, T, C), bool), np.zeros((K, T, C)), np.zeros((K, T), bool)
         stats = channel_stats(s, base_init, dev_cut=self.cut[4], other_cut=self.cut[:4])
-        hard = (stats[..., :4] > self.cut[None, None, None, :4]).any(-1)
+        hard_idx = [0, 1, 2, 3] if self.rail_mask else [1, 2, 3]  # q_ext (railing) is soft by default
+        hard = (stats[..., hard_idx] > self.cut[None, None, None, hard_idx]).any(-1)
         dev = stats[..., 4] if self.own_baseline else np.zeros((K, T, C))
         dev_flag = np.abs(dev) > self.cut[4]
         collapse = dev_flag & (dev < -max(self.drop_cut, self.cut[4]))
@@ -433,8 +435,11 @@ def default_methods() -> list[Method]:
         Plain(), MSP(), LAC(), APS(), GateVote(), GateVote(fixed_tau=0.65), LimenV1(),
         LimenV2(),
         LimenV2(routing=False, name="limen_v2-no_routing"),
-        LimenV2(gain_comp=False, name="limen_v2-no_gain_comp"),
-        LimenV2(own_baseline=False, name="limen_v2-no_own_baseline"),
+        LimenV2(own_baseline=True, name="limen_v2+own_baseline"),
+        LimenV2(own_baseline=True, gain_comp=False, name="limen_v2+own_baseline-no_gain_comp"),
+        LimenV2(rail_mask=True, name="limen_v2+rail_mask"),
+        LimenV2(penalty=0.5, name="limen_v2-penalty05"),
+        LimenV2(hold=0, name="limen_v2-hold0"),
         LimenV2(fast_halt=False, name="limen_v2-no_fast_halt"),
         LimenV2(ema=False, name="limen_v2-no_ema"),
         LimenV2(health=False, name="limen_v2-no_health"),

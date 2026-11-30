@@ -73,6 +73,7 @@ def _cal_stream(d: dict) -> StreamSet:
         trial=d["clean_trial"].astype(np.int64), t_end=d["clean_t_end"],
         post=np.stack([np.zeros(T, bool), d["aug_post"]]),
         fmask=np.stack([np.zeros_like(d["aug_fmask"]), d["aug_fmask"]]),
+        extra={"ftype": np.stack([np.full(T, -1, np.int16), d["aug_ftype"]])},
     )
 
 
@@ -125,6 +126,7 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
         probs=None, feat=td[f"test{seed}_feat"], qual=td[f"test{seed}_qual"], wq=td[f"test{seed}_wq"],
         label=td["test_label"].astype(np.int64), trial=td["test_trial"].astype(np.int64),
         t_end=td["test_t_end"], post=td[f"test{seed}_post"], fmask=td[f"test{seed}_fmask"],
+        extra={"conditions": condition_list()},
     )
     conds = condition_list()
     rows = []
