@@ -1,0 +1,356 @@
+{
+  "report": "Limen EMG/IMU Safety Benchmark",
+  "generated_utc": "2026-11-30T20:02:39+00:00",
+  "dataset": {
+    "source": "limen-synthetic-emg-imu",
+    "license": "Generated in-repo (deterministic, seeded); no external license terms",
+    "kind": "synthetic",
+    "protocol": ""
+  },
+  "configuration": {
+    "seed": 20260722,
+    "intent_classes": [
+      "rest",
+      "knee_flexion",
+      "knee_extension"
+    ],
+    "emg_sample_rate_hz": 1000,
+    "imu_sample_rate_hz": 100,
+    "n_emg_channels": 8,
+    "window_ms": 200,
+    "stride_ms": 20,
+    "bandpass_hz": [
+      20.0,
+      450.0
+    ],
+    "notch_hz": 50.0,
+    "safety": {
+      "t_high": 0.75,
+      "t_low": 0.45,
+      "degraded_velocity_scale": 0.5,
+      "degraded_force_scale": 0.4,
+      "hard_max_torque_nm": 40.0,
+      "hard_max_velocity_rad_s": 6.0,
+      "persistence_windows": 3
+    }
+  },
+  "environment": {
+    "python": "3.11.15",
+    "numpy": "2.2.6",
+    "scipy": "1.15.3",
+    "scikit_learn": "1.6.1",
+    "os": "Windows-10-10.0.26300-SP0",
+    "hardware": "AMD64 (development workstation; no embedded target yet)"
+  },
+  "runs": [
+    {
+      "model": "classical-lda",
+      "condition": "clean",
+      "train_windows": 6111,
+      "eval_windows": 4365,
+      "accuracy": 1.0,
+      "accuracy_on_accepted": 1.0,
+      "false_activation_rate": 0.0,
+      "rejection_rate": 0.0,
+      "envelope_events": {
+        "nominal": 4365,
+        "degraded": 0,
+        "safe_halt": 0
+      },
+      "confusion_matrix": {
+        "classes": [
+          "rest",
+          "knee_flexion",
+          "knee_extension"
+        ],
+        "matrix": [
+          [
+            1455,
+            0,
+            0
+          ],
+          [
+            0,
+            1455,
+            0
+          ],
+          [
+            0,
+            0,
+            1455
+          ]
+        ]
+      },
+      "latency": {
+        "preprocessing": {
+          "p50_ms": 0.0792,
+          "p95_ms": 0.1539,
+          "p99_ms": 0.2087,
+          "max_ms": 0.5711,
+          "mean_ms": 0.0941
+        },
+        "inference": {
+          "p50_ms": 0.1318,
+          "p95_ms": 0.2938,
+          "p99_ms": 0.3897,
+          "max_ms": 1.7237,
+          "mean_ms": 0.1607
+        },
+        "decision_loop": {
+          "p50_ms": 0.0909,
+          "p95_ms": 0.1803,
+          "p99_ms": 0.241,
+          "max_ms": 0.6679,
+          "mean_ms": 0.1072
+        },
+        "end_to_end": {
+          "p50_ms": 0.3048,
+          "p95_ms": 0.6167,
+          "p99_ms": 0.8182,
+          "max_ms": 2.2613,
+          "mean_ms": 0.362
+        }
+      }
+    },
+    {
+      "model": "classical-lda",
+      "condition": "fault_injected",
+      "train_windows": 6111,
+      "eval_windows": 4365,
+      "accuracy": 0.988316,
+      "accuracy_on_accepted": 1.0,
+      "false_activation_rate": 0.0,
+      "rejection_rate": 0.067812,
+      "envelope_events": {
+        "nominal": 4069,
+        "degraded": 9,
+        "safe_halt": 287
+      },
+      "confusion_matrix": {
+        "classes": [
+          "rest",
+          "knee_flexion",
+          "knee_extension"
+        ],
+        "matrix": [
+          [
+            1455,
+            0,
+            0
+          ],
+          [
+            0,
+            1431,
+            24
+          ],
+          [
+            27,
+            0,
+            1428
+          ]
+        ]
+      },
+      "latency": {
+        "preprocessing": {
+          "p50_ms": 0.0741,
+          "p95_ms": 0.139,
+          "p99_ms": 0.2019,
+          "max_ms": 0.4917,
+          "mean_ms": 0.0857
+        },
+        "inference": {
+          "p50_ms": 0.117,
+          "p95_ms": 0.2515,
+          "p99_ms": 0.3434,
+          "max_ms": 1.4726,
+          "mean_ms": 0.1406
+        },
+        "decision_loop": {
+          "p50_ms": 0.0827,
+          "p95_ms": 0.1623,
+          "p99_ms": 0.2265,
+          "max_ms": 6.8144,
+          "mean_ms": 0.0987
+        },
+        "end_to_end": {
+          "p50_ms": 0.2765,
+          "p95_ms": 0.537,
+          "p99_ms": 0.7294,
+          "max_ms": 8.1546,
+          "mean_ms": 0.3249
+        }
+      }
+    },
+    {
+      "model": "temporal-lda-smoothing",
+      "condition": "clean",
+      "train_windows": 6111,
+      "eval_windows": 4365,
+      "accuracy": 1.0,
+      "accuracy_on_accepted": 1.0,
+      "false_activation_rate": 0.0,
+      "rejection_rate": 0.0,
+      "envelope_events": {
+        "nominal": 4365,
+        "degraded": 0,
+        "safe_halt": 0
+      },
+      "confusion_matrix": {
+        "classes": [
+          "rest",
+          "knee_flexion",
+          "knee_extension"
+        ],
+        "matrix": [
+          [
+            1455,
+            0,
+            0
+          ],
+          [
+            0,
+            1455,
+            0
+          ],
+          [
+            0,
+            0,
+            1455
+          ]
+        ]
+      },
+      "latency": {
+        "preprocessing": {
+          "p50_ms": 0.0698,
+          "p95_ms": 0.122,
+          "p99_ms": 0.1548,
+          "max_ms": 0.4152,
+          "mean_ms": 0.0784
+        },
+        "inference": {
+          "p50_ms": 0.1176,
+          "p95_ms": 0.2222,
+          "p99_ms": 0.2999,
+          "max_ms": 30.3265,
+          "mean_ms": 0.1423
+        },
+        "decision_loop": {
+          "p50_ms": 0.0747,
+          "p95_ms": 0.1345,
+          "p99_ms": 0.1746,
+          "max_ms": 0.3353,
+          "mean_ms": 0.0849
+        },
+        "end_to_end": {
+          "p50_ms": 0.264,
+          "p95_ms": 0.4647,
+          "p99_ms": 0.5994,
+          "max_ms": 30.5723,
+          "mean_ms": 0.3057
+        }
+      }
+    },
+    {
+      "model": "temporal-lda-smoothing",
+      "condition": "fault_injected",
+      "train_windows": 6111,
+      "eval_windows": 4365,
+      "accuracy": 0.988545,
+      "accuracy_on_accepted": 0.996812,
+      "false_activation_rate": 0.0,
+      "rejection_rate": 0.074914,
+      "envelope_events": {
+        "nominal": 4038,
+        "degraded": 40,
+        "safe_halt": 287
+      },
+      "confusion_matrix": {
+        "classes": [
+          "rest",
+          "knee_flexion",
+          "knee_extension"
+        ],
+        "matrix": [
+          [
+            1455,
+            0,
+            0
+          ],
+          [
+            0,
+            1432,
+            23
+          ],
+          [
+            27,
+            0,
+            1428
+          ]
+        ]
+      },
+      "latency": {
+        "preprocessing": {
+          "p50_ms": 0.0693,
+          "p95_ms": 0.118,
+          "p99_ms": 0.1465,
+          "max_ms": 0.2669,
+          "mean_ms": 0.0757
+        },
+        "inference": {
+          "p50_ms": 0.1157,
+          "p95_ms": 0.2188,
+          "p99_ms": 0.2862,
+          "max_ms": 0.4885,
+          "mean_ms": 0.1314
+        },
+        "decision_loop": {
+          "p50_ms": 0.0745,
+          "p95_ms": 0.1292,
+          "p99_ms": 0.1675,
+          "max_ms": 0.3518,
+          "mean_ms": 0.0825
+        },
+        "end_to_end": {
+          "p50_ms": 0.261,
+          "p95_ms": 0.4575,
+          "p99_ms": 0.5629,
+          "max_ms": 0.8569,
+          "mean_ms": 0.2895
+        }
+      }
+    }
+  ],
+  "failure_cases": [
+    "[classical-lda/fault_injected] 51 misclassified windows: knee_extension->rest x27, knee_flexion->knee_extension x24",
+    "[temporal-lda-smoothing/fault_injected] 50 misclassified windows: knee_extension->rest x27, knee_flexion->knee_extension x23"
+  ],
+  "research_gate": {
+    "status": "PASS",
+    "decision_windows_evaluated": 17460,
+    "fallback_events_recorded": 623,
+    "accuracy_floor": 0.5,
+    "checks": {
+      "pipeline_runs_end_to_end": true,
+      "p95_latency_reported": true,
+      "fallback_condition_implemented": true,
+      "accuracy_above_chance": true,
+      "reproducibility_controls_present": true,
+      "limitations_stated": true
+    }
+  },
+  "limitations": [
+    "Synthetic dataset: separability is easier than real surface EMG; absolute accuracy numbers must not be quoted as real-world performance.",
+    "Zero-phase offline filtering (filtfilt) is used for replay; an online causal filter will add group delay on hardware.",
+    "Latency is measured on a development workstation under a general-purpose OS; it establishes software cost order-of-magnitude, not embedded worst-case execution time.",
+    "Power is not measured in software; the eventized scheduler addresses the power budget on target hardware.",
+    "Torque/velocity values are simulated actuator abstractions, not physical joint torques."
+  ],
+  "next_hardware_implication": "If p95 decision-loop + inference latency remains well under the 20 ms stride budget on this workstation class, an MCU (Cortex-M7-class) is the justified first target; FPGA acceleration is revisited only if measured online inference or multi-channel preprocessing exceeds the budget.",
+  "provenance": {
+    "command": "python -m limen --out <dir>",
+    "git_commit": "beda189",
+    "generated_utc": "2026-11-30T20:02:26Z",
+    "runtime_s": 10.01,
+    "note": "Accuracy, false-activation and envelope-event counts are deterministic for seed 20260722; latency fields are workstation timings and vary run to run."
+  }
+}
