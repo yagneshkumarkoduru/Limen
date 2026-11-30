@@ -1,0 +1,442 @@
+"""Reject-option methods compared on FaultBench.
+
+Every method sees the same classifier outputs and returns, for each
+condition k, threshold index h and window t, whether actuation authority is
+granted (``accept``) and which intent would be actuated (``pred``).
+Thresholds sweep the risk-coverage curve; the runner picks one deployment
+threshold per method from calibration subjects only.
+
+Baselines (published methods):
+
+- ``plain``: the classifier, always actuating.
+- ``msp``: softmax-threshold reject option (Chow 1970; Hendrycks & Gimpel
+  2017): actuate when the max class probability reaches a threshold.
+- ``lac``: split-conformal LAC prediction sets (Sadinle, Lei, Wasserman,
+  JASA 2019); actuate only when the set at level alpha is a singleton.
+- ``aps``: split-conformal APS sets (Romano, Sesia, Candes, NeurIPS 2020),
+  non-randomized; actuate only on singleton sets.
+- ``gate_vote``: confidence gate plus temporal plurality vote over a FIFO of
+  the last D = 5 accepted predictions; a command is issued only when the
+  current window passes the gate and the buffer is full (Shinde, Shete,
+  Mehendale, Front. Rehabil. Sci. 2026). ``gate_vote_tau065`` is the
+  paper's own operating point (tau = 0.65).
+- ``limen_v1``: the Limen envelope as shipped before this benchmark:
+  confidence times a rule-based window credibility, two-band hysteresis
+  (gap 0.30) with a 3-window persistence before SAFE_HALT.
+
+In-house:
+
+- ``limen_v2``: the fault-aware Limen envelope (see :class:`LimenV2`).
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from numpy.typing import NDArray
+
+from .streams import CalibContext, StreamSet
+
+INF = np.inf
+
+
+def quantile_grid(scores: NDArray, n: int = 41) -> NDArray[np.float64]:
+    q = np.quantile(np.asarray(scores, dtype=np.float64), np.linspace(0.0, 1.0, n))
+    return np.concatenate([[-INF], np.unique(q), [INF]])
+
+
+class Method:
+    name = "method"
+    deploy_fixed_threshold: float | None = None  # if set, deployment uses this grid value
+
+    def fit(self, ctx: CalibContext) -> None:  # pragma: no cover - interface
+        pass
+
+    def grid(self) -> NDArray[np.float64]:
+        raise NotImplementedError
+
+    def decide(self, s: StreamSet) -> tuple[NDArray[np.bool_], NDArray[np.int64]]:
+        raise NotImplementedError
+
+
+class ScoreMethod(Method):
+    """Stateless: accept iff score >= threshold; pred = argmax probs."""
+
+    def score(self, s: StreamSet) -> NDArray[np.float64]:
+        raise NotImplementedError
+
+    def fit(self, ctx: CalibContext) -> None:
+        cal = np.concatenate([self.score(st)[0] for st in ctx.streams])
+        self._grid = quantile_grid(cal)
+
+    def grid(self) -> NDArray[np.float64]:
+        return self._grid
+
+    def decide(self, s: StreamSet):
+        sc = self.score(s)  # [K, T]
+        acc = sc[:, None, :] >= self._grid[None, :, None]
+        return acc, s.probs.argmax(-1)[:, None, :]
+
+
+class Plain(Method):
+    name = "plain"
+
+    def grid(self):
+        return np.array([-INF])
+
+    def decide(self, s):
+        return np.ones((s.K, 1, s.T), bool), s.probs.argmax(-1)[:, None, :]
+
+
+class MSP(ScoreMethod):
+    name = "msp"
+
+    def score(self, s):
+        return s.probs.max(-1).astype(np.float64)
+
+
+def conformal_quantile(scores: NDArray, alpha: float) -> float:
+    n = len(scores)
+    rank = math.ceil((n + 1) * (1.0 - alpha))
+    if rank > n:
+        return INF
+    return float(np.sort(scores)[rank - 1])
+
+
+class LAC(Method):
+    """Split-conformal LAC: set = {y : 1 - p_y <= qhat}; actuate on singletons."""
+
+    name = "lac"
+    alphas = np.concatenate([[1e-4], np.linspace(0.01, 0.99, 50)])
+
+    def fit(self, ctx):
+        scores = []
+        for st in ctx.streams:
+            p = st.probs[0]
+            scores.append(1.0 - p[np.arange(st.T), st.label])
+        scores = np.concatenate(scores)
+        self._q = np.array([conformal_quantile(scores, a) for a in self.alphas])
+
+    def grid(self):
+        return self.alphas
+
+    def decide(self, s):
+        p = s.probs.astype(np.float64)  # [K, T, n]
+        thr_p = 1.0 - self._q  # include class if p >= thr_p
+        n_in = (p[:, None, :, :] >= thr_p[None, :, None, None]).sum(-1)  # [K, H, T]
+        return n_in == 1, s.probs.argmax(-1)[:, None, :]
+
+
+class APS(Method):
+    """Split-conformal APS (non-randomized); actuate on singletons."""
+
+    name = "aps"
+    alphas = LAC.alphas
+
+    @staticmethod
+    def _mass_before(p: NDArray) -> NDArray:
+        # for each class y: total probability of classes ranked strictly above y
+        order = np.argsort(-p, axis=-1)
+        sorted_p = np.take_along_axis(p, order, -1)
+        cum_before = np.cumsum(sorted_p, -1) - sorted_p
+        out = np.empty_like(p)
+        np.put_along_axis(out, order, cum_before, -1)
+        return out
+
+    def fit(self, ctx):
+        scores = []
+        for st in ctx.streams:
+            p = st.probs[0].astype(np.float64)
+            before = self._mass_before(p)
+            idx = np.arange(st.T)
+            scores.append(before[idx, st.label] + p[idx, st.label])
+        scores = np.concatenate(scores)
+        self._q = np.array([conformal_quantile(scores, a) for a in self.alphas])
+
+    def grid(self):
+        return self.alphas
+
+    def decide(self, s):
+        p = s.probs.astype(np.float64)
+        before = self._mass_before(p)  # class y in set iff mass strictly above y < qhat
+        n_in = (before[:, None, :, :] < self._q[None, :, None, None]).sum(-1)
+        return n_in == 1, s.probs.argmax(-1)[:, None, :]
+
+
+class GateVote(Method):
+    """Confidence gate + FIFO plurality vote (Shinde et al. 2026)."""
+
+    name = "gate_vote"
+    depth = 5
+
+    def __init__(self, fixed_tau: float | None = None) -> None:
+        self.fixed_tau = fixed_tau
+        if fixed_tau is not None:
+            self.name = "gate_vote_tau065"
+
+    def fit(self, ctx):
+        if self.fixed_tau is not None:
+            self._grid = np.array([self.fixed_tau])
+        else:
+            cal = np.concatenate([st.probs[0].max(-1) for st in ctx.streams])
+            self._grid = quantile_grid(cal)
+
+    def grid(self):
+        return self._grid
+
+    def decide(self, s):
+        K, T, n = s.probs.shape
+        H = len(self._grid)
+        conf = s.probs.max(-1)
+        top = s.probs.argmax(-1)
+        buf = np.full((K, H, self.depth), -1, np.int64)
+        count = np.zeros((K, H), np.int64)
+        acc_out = np.zeros((K, H, T), bool)
+        pred_out = np.zeros((K, H, T), np.int64)
+        recency = (np.arange(self.depth) + 1) * 1e-3  # tie-break toward the newest vote
+        for t in range(T):
+            gate = conf[:, t][:, None] >= self._grid[None, :]  # [K, H]
+            # push current prediction where gated in
+            pushed = np.where(gate[..., None], np.concatenate([buf[..., 1:], np.broadcast_to(top[:, t][:, None, None], (K, H, 1))], -1), buf)
+            buf = pushed
+            count = np.where(gate, np.minimum(count + 1, self.depth), count)
+            full = gate & (count >= self.depth)
+            onehot = (buf[..., None] == np.arange(n)).astype(np.float64)  # [K,H,D,n]
+            votes = onehot.sum(2) + (onehot * recency[None, None, :, None]).sum(2)
+            pred_out[:, :, t] = votes.argmax(-1)
+            acc_out[:, :, t] = full
+        return acc_out, pred_out
+
+
+# ---------------------------------------------------------------------------
+# Limen v1 (as shipped)
+# ---------------------------------------------------------------------------
+
+def _v1_reliability(s: StreamSet, flat_floor: float) -> NDArray[np.float64]:
+    rms = np.exp(s.feat[..., 0].astype(np.float64))  # [K, T, C]
+    n_flat = (rms < flat_floor).sum(-1)
+    rel = np.where(n_flat > 0, np.maximum(0.0, 1.0 - 0.25 * n_flat), 1.0)
+    railed = s.qual[..., 0].max(-1) > 0.01
+    rel = rel * np.where(railed, 0.6, 1.0)
+    burst = s.wq[..., 0] > 0.90
+    rel = rel * np.where(burst, 0.3, 1.0)
+    return rel
+
+
+class LimenV1(Method):
+    """Limen envelope v1: score = confidence x credibility, hysteresis + persistence.
+
+    The credibility rules follow ``limen.safety.SignalQualityGate``: each dead
+    channel (RMS under the floor) deducts 0.25, railing (over 1% of samples on
+    the extremes) multiplies by 0.6, a common-mode burst (implied coupling
+    above 0.90) multiplies by 0.3. The floor is 5 uV in v1; on data in other
+    units it is set to 2% of the median clean channel RMS of the
+    calibration subjects. Authority is granted in NOMINAL and DEGRADED.
+    """
+
+    name = "limen_v1"
+    gap = 0.30
+    persistence = 3
+
+    def fit(self, ctx):
+        rms = np.concatenate([np.exp(st.feat[0, :, :, 0]).ravel() for st in ctx.streams])
+        self.flat_floor = 5.0 if ctx.dataset == "uci" else 0.02 * float(np.median(rms))
+        cal = np.concatenate([(st.probs[0].max(-1) * _v1_reliability(st, self.flat_floor)[0]) for st in ctx.streams])
+        g = quantile_grid(cal)
+        self._grid = np.concatenate([[0.0], g[1:-1], [1.01]])  # thresholds must be > 0 for the band logic
+
+    def grid(self):
+        return self._grid
+
+    def decide(self, s):
+        score = s.probs.max(-1) * _v1_reliability(s, self.flat_floor)  # [K, T]
+        K, T = score.shape
+        low = self._grid[None, :]
+        high = np.minimum(low + self.gap, 0.999)
+        state = np.zeros((K, len(self._grid)), np.int8)  # 0 nominal, 1 degraded, 2 halt
+        run = np.zeros((K, len(self._grid)), np.int64)
+        acc = np.zeros((K, len(self._grid), T), bool)
+        for t in range(T):
+            sc = score[:, t][:, None]
+            below = sc < low
+            run = np.where(below, run + 1, 0)
+            new = np.where(sc >= high, 0, np.where(~below, 1, state))
+            new = np.where(run >= self.persistence, 2, new)
+            state = new.astype(np.int8)
+            acc[:, :, t] = state != 2
+        return acc, s.probs.argmax(-1)[:, None, :]
+
+
+# ---------------------------------------------------------------------------
+# Limen v2 (fault-aware envelope)
+# ---------------------------------------------------------------------------
+
+def channel_stats(s: StreamSet, base_init: NDArray | None = None, beta: float = 0.02,
+                  dev_cut: float | None = None, other_cut: NDArray | None = None):
+    """Per-channel anomaly statistics, including the own-baseline deviation.
+
+    rel = log RMS minus the across-channel median (removes overall effort);
+    the baseline is a causal EMA of rel over windows the detector deems
+    healthy, so a persistent fault is never absorbed into the baseline.
+    Returns stats [K, T, C, 5]: q_ext, q_stuck, q_lf, q_dc, rel - baseline
+    (signed).
+    """
+    logrms = s.feat[..., 0].astype(np.float64)
+    rel = logrms - np.median(logrms, axis=-1, keepdims=True)
+    K, T, C = rel.shape
+    dev = np.zeros((K, T, C))
+    base = rel[:, 0, :].copy() if base_init is None else np.broadcast_to(base_init, (K, C)).copy()
+    q = s.qual.astype(np.float64)
+    for t in range(T):
+        d = rel[:, t] - base
+        dev[:, t] = d
+        healthy = np.ones((K, C), bool)
+        if dev_cut is not None:
+            healthy &= np.abs(d) <= dev_cut
+        if other_cut is not None:
+            healthy &= (q[:, t] <= other_cut[None, None, :]).all(-1)
+        base = np.where(healthy, base + beta * (rel[:, t] - base), base)
+    return np.concatenate([q, dev[..., None]], axis=-1)
+
+
+class LimenV2(Method):
+    """Fault-aware Limen envelope.
+
+    Ideas (each switchable for the ablation):
+
+    1. ``detector``: a one-class per-channel fault detector. Five label-free
+       statistics per channel (extreme-sample excess, stuck samples,
+       low-frequency power fraction, DC-to-RMS ratio, deviation of the
+       channel's relative log-RMS from its own causal baseline) are compared
+       with cuts at the 99.9th percentile of *clean* calibration-subject
+       windows. No fault example is used to set them.
+    2. ``routing``: channels with destroyed information (stuck, railed, DC
+       stuck, motion-dominated, or a collapse of relative RMS below
+       ``drop_cut`` nats) are masked and the same network is re-queried on
+       the remaining channels (it was trained with random channel masking).
+    3. ``gain_comp``: a channel whose only anomaly is a moderate shift of its
+       relative log-RMS from its own baseline is treated as a gain change:
+       its two log-amplitude features are shifted back by the measured
+       deviation and the channel is kept (the other four features are gain
+       invariant).
+    4. ``fast_halt``: a window-level artifact (common-mode coupling above its
+       clean 99.9th percentile, a quarter of channels with a hard flag, or
+       fewer than half the channels usable) multiplies the score by ``penalty`` at once
+       and keeps it there for ``hold`` further windows (fast halt, slow
+       resume), replacing v1's 3-window persistence delay.
+    5. ``ema``: causal exponential smoothing of the (routed) probabilities,
+       reset whenever the channel mask changes.
+    6. ``health``: the score is multiplied by the usable-channel fraction.
+    """
+
+    def __init__(self, detector: bool = True, own_baseline: bool = True, routing: bool = True,
+                 gain_comp: bool = True, fast_halt: bool = True, ema: bool = True, health: bool = True,
+                 hold: int = 2, ema_keep: float = 0.5, penalty: float = 0.2, drop_cut: float = 3.0,
+                 name: str = "limen_v2") -> None:
+        self.detector, self.own_baseline, self.routing = detector, own_baseline, routing
+        self.gain_comp, self.fast_halt, self.ema, self.health = gain_comp, fast_halt, ema, health
+        self.hold, self.ema_keep, self.penalty, self.drop_cut = hold, ema_keep, penalty, drop_cut
+        self.name = name
+        self.base_init = None
+
+    # -- detector --------------------------------------------------------
+    def _detect(self, s: StreamSet, base_init):
+        """Return (mask_out [K,T,C], comp [K,T,C] log-gain correction, artifact [K,T])."""
+        K, T, C = s.feat.shape[:3]
+        if not self.detector:
+            return np.zeros((K, T, C), bool), np.zeros((K, T, C)), np.zeros((K, T), bool)
+        stats = channel_stats(s, base_init, dev_cut=self.cut[4], other_cut=self.cut[:4])
+        hard = (stats[..., :4] > self.cut[None, None, None, :4]).any(-1)
+        dev = stats[..., 4] if self.own_baseline else np.zeros((K, T, C))
+        dev_flag = np.abs(dev) > self.cut[4]
+        collapse = dev_flag & (dev < -max(self.drop_cut, self.cut[4]))
+        if self.gain_comp:
+            mask_out = hard | collapse
+            comp = np.where(dev_flag & ~mask_out, dev, 0.0)
+        else:
+            mask_out = hard | dev_flag
+            comp = np.zeros((K, T, C))
+        artifact = (s.wq[..., 0] > self.rho_cut) | (hard.mean(-1) >= 0.25)
+        return mask_out, comp, artifact
+
+    def fit(self, ctx: CalibContext) -> None:
+        clean_stats = []
+        for st in ctx.streams:
+            one = StreamSet(probs=st.probs[:1], feat=st.feat[:1], qual=st.qual[:1], wq=st.wq[:1],
+                            label=st.label, trial=st.trial, t_end=st.t_end, post=st.post[:1], fmask=st.fmask[:1])
+            clean_stats.append(channel_stats(one)[0].reshape(-1, 5))
+        allstats = np.concatenate(clean_stats)
+        allstats[:, 4] = np.abs(allstats[:, 4])
+        self.cut = np.quantile(allstats, 0.999, axis=0)
+        self.rho_cut = float(np.quantile(np.concatenate([st.wq[0, :, 0] for st in ctx.streams]), 0.999))
+        self.base_init = None
+        if ctx.target_shot is not None:
+            lr = ctx.target_shot.feat[0, :, :, 0].astype(np.float64)
+            self.base_init = np.mean(lr - np.median(lr, axis=-1, keepdims=True), axis=0)
+        cal = np.concatenate([self._score(st, None)[0][0] for st in ctx.streams])
+        self._grid = quantile_grid(cal)
+
+    def grid(self):
+        return self._grid
+
+    def _score(self, s: StreamSet, base_init):
+        K, T, n = s.probs.shape
+        C = s.feat.shape[2]
+        mask_out, comp, artifact = self._detect(s, base_init)
+        mask = ~mask_out
+        n_ok = mask.sum(-1)
+        probs = s.probs.astype(np.float64)
+        touched = mask_out.any(-1) | (comp != 0).any(-1)
+        if not self.routing:
+            touched &= False
+        need = touched & (n_ok >= 1)
+        if need.any():
+            f = s.feat[need].astype(np.float32).copy()
+            f[..., 0] -= comp[need].astype(np.float32)
+            f[..., 1] -= comp[need].astype(np.float32)
+            probs = probs.copy()
+            probs[need] = s.model.predict_proba(f, mask[need].astype(np.float32))
+        bad = n_ok < 0.5 * C
+        if self.fast_halt:
+            bad = bad | artifact
+        out = np.empty_like(probs)
+        prev = probs[:, 0].copy()
+        prev_mask = mask[:, 0].copy()
+        hold_left = np.zeros(K, np.int64)
+        held = np.zeros((K, T), bool)
+        for t in range(T):
+            p = probs[:, t]
+            if self.ema:
+                changed = (mask[:, t] != prev_mask).any(-1)
+                sm = np.where(changed[:, None], p, self.ema_keep * prev + (1 - self.ema_keep) * p)
+            else:
+                sm = p
+            out[:, t] = sm
+            prev, prev_mask = sm, mask[:, t]
+            hold_left = np.where(bad[:, t], self.hold, np.maximum(hold_left - 1, 0))
+            held[:, t] = bad[:, t] | ((hold_left > 0) & self.fast_halt)
+        score = out.max(-1)
+        if self.health:
+            score = score * (n_ok / C)
+        score = np.where(held, self.penalty * score, score)
+        return score, out.argmax(-1)
+
+    def decide(self, s):
+        score, pred = self._score(s, self.base_init)
+        acc = score[:, None, :] >= self._grid[None, :, None]
+        return acc, pred[:, None, :]
+
+
+def default_methods() -> list[Method]:
+    return [
+        Plain(), MSP(), LAC(), APS(), GateVote(), GateVote(fixed_tau=0.65), LimenV1(),
+        LimenV2(),
+        LimenV2(routing=False, name="limen_v2-no_routing"),
+        LimenV2(gain_comp=False, name="limen_v2-no_gain_comp"),
+        LimenV2(own_baseline=False, name="limen_v2-no_own_baseline"),
+        LimenV2(fast_halt=False, name="limen_v2-no_fast_halt"),
+        LimenV2(ema=False, name="limen_v2-no_ema"),
+        LimenV2(health=False, name="limen_v2-no_health"),
+        LimenV2(detector=False, fast_halt=False, health=False, name="limen_v2-ema_only"),
+    ]
