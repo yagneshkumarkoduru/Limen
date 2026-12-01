@@ -286,6 +286,7 @@ DATASET_VERSIONS = {
     "db5": "NinaPro DB5 preprocessed (ninapro.hevs.ch/files/DB5_Preproc/s1-s10.zip), exercise 2",
     "grabmyo": "GRABMyo 1.1.0 (PhysioNet, physionet-open/grabmyo/1.1.0), session 1",
     "uci": "UCI sEMG for Basic Hand Movements, Database 1 (DOI 10.24432/C5TK53)",
+    "db5dev": "NinaPro DB5 preprocessed, exercise 2; DEVELOPMENT protocol (test repetition 5)",
 }
 
 

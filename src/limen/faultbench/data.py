@@ -10,9 +10,12 @@ Datasets (none are redistributed; pass the root directory explicitly):
   (17 movements + rest), two Myo armbands, 16 channels, 200 Hz, 6
   repetitions. A trial is one movement repetition plus 1 s of the
   surrounding rest on each side; rest samples carry the rest label.
-- ``grabmyo``: GRABMyo 1.1.0 (Pradhan et al., Sci Data 2022; PhysioNet,
-  CC BY 4.0), session 1, 43 participants, 16 gestures + rest, 16 forearm +
-  12 wrist bipolar channels, 2048 Hz, 7 trials of 5 s each.
+- ``grabmyo``: GRABMyo 1.1.0 (Pradhan et al., Sci Data 2022; PhysioNet open
+  access; the PhysioNet page lists CC BY 4.0 and the bundled readme ODC-BY
+  1.0), session 1, 43 participants, 16 gestures + rest (gesture 17), 16
+  forearm + 12 wrist bipolar channels, recorded at 2048 Hz and decimated
+  here by 2 to 1024 Hz (zero-phase FIR anti-alias filter; the recording band
+  is below 500 Hz), 7 trials of 5 s each.
 - ``uci``: UCI "sEMG for Basic Hand Movements" Database 1 (Sapsanis et al.
   2013, CC BY 4.0), 5 subjects, 6 grasps, 2 channels, 500 Hz, 30 trials of
   6 s. Not to be confused with the 36-subject "UCI-EMG" set used by EMGBench.
@@ -69,7 +72,7 @@ DB5_SPEC = DatasetSpec(
 
 GRABMYO_SPEC = DatasetSpec(
     name="grabmyo",
-    fs=2048.0,
+    fs=1024.0,
     n_channels=28,
     class_names=tuple(f"g{i}" for i in range(1, 17)) + ("rest",),
     rest_class=16,
@@ -171,6 +174,8 @@ GRABMYO_CHANNELS = tuple(f"F{i}" for i in range(1, 17)) + tuple(f"W{i}" for i in
 
 
 def load_grabmyo_subject(root: Path, subject: str, session: int = 1) -> list[Trial]:
+    from scipy.signal import decimate
+
     pid = int(subject[1:])
     folder = Path(root) / f"Session{session}" / f"session{session}_participant{pid}"
     trials: list[Trial] = []
@@ -179,9 +184,9 @@ def load_grabmyo_subject(root: Path, subject: str, session: int = 1) -> list[Tri
             hea = folder / f"session{session}_participant{pid}_gesture{gesture}_trial{trial}.hea"
             phys, names, fs = read_wfdb16(hea)
             cols = [names.index(ch) for ch in GRABMYO_CHANNELS]
-            emg = phys[:, cols]
+            emg = decimate(phys[:, cols].astype(np.float64), 2, ftype="fir", axis=0, zero_phase=True).astype(np.float32)
             labels = np.full(emg.shape[0], gesture - 1, dtype=np.int16)
-            trials.append(Trial(emg=np.ascontiguousarray(emg), labels=labels, rep=trial, fs=fs))
+            trials.append(Trial(emg=np.ascontiguousarray(emg), labels=labels, rep=trial, fs=fs / 2.0))
     return trials
 
 

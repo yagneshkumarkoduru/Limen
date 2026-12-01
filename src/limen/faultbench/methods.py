@@ -283,11 +283,20 @@ def channel_stats(s: StreamSet, base_init: NDArray | None = None, beta: float = 
     (signed).
     """
     logrms = s.feat[..., 0].astype(np.float64)
-    rel = logrms - np.median(logrms, axis=-1, keepdims=True)
+    q = s.qual.astype(np.float64)
+    if other_cut is not None:
+        # reference level over channels without a quality flag, so faulted
+        # channels cannot drag the reference of the healthy ones
+        flagged = (q > other_cut[None, None, None, :]).any(-1)
+        ref = np.nanmedian(np.where(flagged, np.nan, logrms), axis=-1, keepdims=True) if (~flagged).any() else None
+        full = np.median(logrms, axis=-1, keepdims=True)
+        ref = full if ref is None else np.where(np.isnan(ref), full, ref)
+    else:
+        ref = np.median(logrms, axis=-1, keepdims=True)
+    rel = logrms - ref
     K, T, C = rel.shape
     dev = np.zeros((K, T, C))
     base = rel[:, 0, :].copy() if base_init is None else np.broadcast_to(base_init, (K, C)).copy()
-    q = s.qual.astype(np.float64)
     for t in range(T):
         d = rel[:, t] - base
         dev[:, t] = d
@@ -298,6 +307,22 @@ def channel_stats(s: StreamSet, base_init: NDArray | None = None, beta: float = 
             healthy &= (q[:, t] <= other_cut[None, None, :]).all(-1)
         base = np.where(healthy, base + beta * (rel[:, t] - base), base)
     return np.concatenate([q, dev[..., None]], axis=-1)
+
+
+def _dispersion(feat: NDArray, mask_out: NDArray | None) -> NDArray:
+    """Across-channel spread (std) of log RMS over channels not masked out.
+
+    Independent electrode gain errors widen this spread far beyond what
+    muscle activation patterns produce on clean recordings.
+    """
+    lr = feat[..., 0].astype(np.float64)
+    if mask_out is None:
+        return lr.std(-1)
+    lr = np.where(mask_out, np.nan, lr)
+    ok = (~mask_out).sum(-1) >= 2
+    with np.errstate(all="ignore"):
+        d = np.nanstd(lr, axis=-1)
+    return np.where(ok, d, 0.0)
 
 
 class LimenV2(Method):
@@ -330,13 +355,19 @@ class LimenV2(Method):
     6. ``health``: the score is multiplied by the usable-channel fraction.
     """
 
-    def __init__(self, detector: bool = True, own_baseline: bool = False, routing: bool = True,
-                 gain_comp: bool = True, fast_halt: bool = True, ema: bool = True, health: bool = True,
-                 rail_mask: bool = False, hold: int = 2, ema_keep: float = 0.5, penalty: float = 0.2,
-                 drop_cut: float = 3.0, name: str = "limen_v2") -> None:
-        self.detector, self.own_baseline, self.routing = detector, own_baseline, routing
-        self.rail_mask = rail_mask
-        self.gain_comp, self.fast_halt, self.ema, self.health = gain_comp, fast_halt, ema, health
+    def __init__(self, detector: bool = True, dev_mode: str = "off", routing: bool = True,
+                 fast_halt: bool = True, ema: bool = True, health: bool = True,
+                 rail_mask: bool = False, stuck_min: float = 0.0, hold: int = 2, ema_keep: float = 0.5,
+                 penalty: float = 0.2, drop_cut: float = 3.0, dispersion: bool = False,
+                 disp_penalty: float = 0.2, name: str = "limen_v2") -> None:
+        self.dispersion, self.disp_penalty = dispersion, disp_penalty
+        if dev_mode not in ("off", "comp", "mask", "soft"):
+            raise ValueError(dev_mode)
+        self.detector, self.dev_mode, self.routing = detector, dev_mode, routing
+        self.own_baseline = dev_mode != "off"
+        self.gain_comp = dev_mode == "comp"
+        self.rail_mask, self.stuck_min = rail_mask, stuck_min
+        self.fast_halt, self.ema, self.health = fast_halt, ema, health
         self.hold, self.ema_keep, self.penalty, self.drop_cut = hold, ema_keep, penalty, drop_cut
         self.name = name
         self.base_init = None
@@ -348,17 +379,24 @@ class LimenV2(Method):
         if not self.detector:
             return np.zeros((K, T, C), bool), np.zeros((K, T, C)), np.zeros((K, T), bool)
         stats = channel_stats(s, base_init, dev_cut=self.cut[4], other_cut=self.cut[:4])
+        cut = self.cut.copy()
+        cut[1] = max(cut[1], self.stuck_min)
         hard_idx = [0, 1, 2, 3] if self.rail_mask else [1, 2, 3]  # q_ext (railing) is soft by default
-        hard = (stats[..., hard_idx] > self.cut[None, None, None, hard_idx]).any(-1)
+        hard = (stats[..., hard_idx] > cut[None, None, None, hard_idx]).any(-1)
         dev = stats[..., 4] if self.own_baseline else np.zeros((K, T, C))
-        dev_flag = np.abs(dev) > self.cut[4]
-        collapse = dev_flag & (dev < -max(self.drop_cut, self.cut[4]))
-        if self.gain_comp:
+        dev_flag = np.abs(dev) > cut[4]
+        comp = np.zeros((K, T, C))
+        self._dev_frac = np.zeros((K, T))
+        if self.dev_mode == "comp":
+            collapse = dev_flag & (dev < -max(self.drop_cut, cut[4]))
             mask_out = hard | collapse
             comp = np.where(dev_flag & ~mask_out, dev, 0.0)
-        else:
+        elif self.dev_mode == "mask":
             mask_out = hard | dev_flag
-            comp = np.zeros((K, T, C))
+        else:
+            mask_out = hard
+            if self.dev_mode == "soft":
+                self._dev_frac = (dev_flag & ~hard).mean(-1)
         artifact = (s.wq[..., 0] > self.rho_cut) | (hard.mean(-1) >= 0.25)
         return mask_out, comp, artifact
 
@@ -372,6 +410,7 @@ class LimenV2(Method):
         allstats[:, 4] = np.abs(allstats[:, 4])
         self.cut = np.quantile(allstats, 0.999, axis=0)
         self.rho_cut = float(np.quantile(np.concatenate([st.wq[0, :, 0] for st in ctx.streams]), 0.999))
+        self.disp_cut = float(np.quantile(np.concatenate([_dispersion(st.feat[0], None) for st in ctx.streams]), 0.999))
         self.base_init = None
         if ctx.target_shot is not None:
             lr = ctx.target_shot.feat[0, :, :, 0].astype(np.float64)
@@ -421,6 +460,11 @@ class LimenV2(Method):
         score = out.max(-1)
         if self.health:
             score = score * (n_ok / C)
+        if self.dev_mode == "soft":
+            score = score * (1.0 - self._dev_frac)
+        if self.dispersion:
+            disp = _dispersion(s.feat, mask_out)
+            score = np.where(disp > self.disp_cut, self.disp_penalty * score, score)
         score = np.where(held, self.penalty * score, score)
         return score, out.argmax(-1)
 
