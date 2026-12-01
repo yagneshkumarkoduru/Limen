@@ -44,14 +44,15 @@ from .metrics import A_GRID, curve_points, envelope, halt_latency, summarize_cur
 from .streams import CalibContext, StreamSet
 
 TARGET_AVAILABILITY = 0.70
+MAX_CAL_SUBJECTS = 6
 CURVE_POINTS = np.linspace(0.0, 1.0, 21)
 
 
 def load_methods(plugin: str | None):
-    if plugin is None:
-        from .methods import default_methods
+    if plugin is None or plugin in ("full", "main"):
+        from .methods import default_methods, main_methods
 
-        return default_methods()
+        return main_methods() if plugin == "main" else default_methods()
     path, func = plugin.rsplit(":", 1)
     spec = importlib.util.spec_from_file_location("faultbench_plugin", path)
     mod = importlib.util.module_from_spec(spec)
@@ -106,7 +107,7 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
     others = [s for s in spec.subjects if s != test_subject]
     rng = np.random.default_rng([seed, fold_index, 20261201])
     perm = [others[i] for i in rng.permutation(len(others))]
-    n_cal = max(1, int(round(0.25 * len(others))))
+    n_cal = max(1, min(MAX_CAL_SUBJECTS, int(round(0.25 * len(others)))))
     cal_subj, fit_subj = sorted(perm[:n_cal]), sorted(perm[n_cal:])
 
     fit_feat, fit_label = [], []
@@ -118,7 +119,20 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
     fit_label = np.concatenate(fit_label).astype(np.int64)
     C, F = fit_feat.shape[1], fit_feat.shape[2]
     model = MaskedMLPClassifier(C, F, spec.n_classes, seed=seed * 1000 + fold_index)
-    model.fit(fit_feat, fit_label)
+    # the trained base model is cached outside the repository so runs that
+    # differ only in their method list reuse the identical classifier
+    model_path = Path(work).parent / "models" / f"{dataset}_{test_subject}_seed{seed}.pt"
+    if model_path.exists():
+        state = torch.load(model_path, weights_only=False)
+        model.net.load_state_dict(state["net"])
+        model.mu, model.sd = state["mu"], state["sd"]
+        model.net.eval()
+    else:
+        model.fit(fit_feat, fit_label)
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = model_path.with_suffix(f".tmp{os.getpid()}")
+        torch.save({"net": model.net.state_dict(), "mu": model.mu, "sd": model.sd}, tmp)
+        os.replace(tmp, model_path)
 
     cal_streams = [_cal_stream(_load(cache_p, dataset, s)) for s in cal_subj]
     td = _load(cache_p, dataset, test_subject)
@@ -143,11 +157,10 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
                 fmask=np.zeros((1, int(sel.sum()), C), bool), model=m_k)
         else:
             m_k, shot_stream = model, None
-        for st in cal_streams:
+        for st in cal_streams + [test]:
             st.probs = m_k.predict_proba(st.feat)
             st.model = m_k
-        test.probs = m_k.predict_proba(test.feat)
-        test.model = m_k
+            st.extra.pop("_routed_cache", None)  # routed outputs depend on the shot's classifier
         cal_acc = float(np.mean(np.concatenate([st.correct()[0] for st in cal_streams])))
         test_acc = [float(np.mean(test.correct()[ci][test.post[ci]])) for ci in range(len(conds))]
         info["shots"][str(k)] = {"cal_clean_acc": cal_acc, "test_acc_by_condition": test_acc}
@@ -301,7 +314,8 @@ def main() -> int:
     ap.add_argument("--subjects", nargs="*", default=None)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=2)
-    ap.add_argument("--plugin", default=None, help="file.py:function returning the method list")
+    ap.add_argument("--plugin", default=None,
+                    help="'full' (default methods with ablations), 'main', or file.py:function returning the method list")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
     spec = SPECS[args.dataset]
@@ -328,7 +342,7 @@ def main() -> int:
         "shots": args.shots,
         "subjects": subjects,
         "protocol": {
-            "split": "leave-one-subject-out; remaining subjects split 75/25 into FIT/CAL per seed",
+            "split": f"leave-one-subject-out; remaining subjects split into FIT and CAL (25%, at most {MAX_CAL_SUBJECTS}) per seed",
             "window_s": spec.window_s, "stride_s": spec.stride_s, "fault_onset_s": spec.onset_s,
             "test_reps": list(spec.test_reps), "shot_reps_pool": list(spec.shot_reps),
             "deployment_threshold": f"grid point with clean CAL availability closest to {TARGET_AVAILABILITY} from above",

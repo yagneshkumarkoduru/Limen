@@ -32,6 +32,7 @@ In-house:
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 from numpy.typing import NDArray
@@ -288,7 +289,9 @@ def channel_stats(s: StreamSet, base_init: NDArray | None = None, beta: float = 
         # reference level over channels without a quality flag, so faulted
         # channels cannot drag the reference of the healthy ones
         flagged = (q > other_cut[None, None, None, :]).any(-1)
-        ref = np.nanmedian(np.where(flagged, np.nan, logrms), axis=-1, keepdims=True) if (~flagged).any() else None
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            ref = np.nanmedian(np.where(flagged, np.nan, logrms), axis=-1, keepdims=True) if (~flagged).any() else None
         full = np.median(logrms, axis=-1, keepdims=True)
         ref = full if ref is None else np.where(np.isnan(ref), full, ref)
     else:
@@ -320,47 +323,54 @@ def _dispersion(feat: NDArray, mask_out: NDArray | None) -> NDArray:
         return lr.std(-1)
     lr = np.where(mask_out, np.nan, lr)
     ok = (~mask_out).sum(-1) >= 2
-    with np.errstate(all="ignore"):
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
         d = np.nanstd(lr, axis=-1)
     return np.where(ok, d, 0.0)
 
 
 class LimenV2(Method):
-    """Fault-aware Limen envelope.
+    """Fault-aware Limen envelope (design frozen on the DB5 development protocol).
 
-    Ideas (each switchable for the ablation):
+    Final configuration and the ideas behind it, each switchable for the
+    ablation:
 
-    1. ``detector``: a one-class per-channel fault detector. Five label-free
-       statistics per channel (extreme-sample excess, stuck samples,
-       low-frequency power fraction, DC-to-RMS ratio, deviation of the
-       channel's relative log-RMS from its own causal baseline) are compared
-       with cuts at the 99.9th percentile of *clean* calibration-subject
-       windows. No fault example is used to set them.
-    2. ``routing``: channels with destroyed information (stuck, railed, DC
-       stuck, motion-dominated, or a collapse of relative RMS below
-       ``drop_cut`` nats) are masked and the same network is re-queried on
-       the remaining channels (it was trained with random channel masking).
-    3. ``gain_comp``: a channel whose only anomaly is a moderate shift of its
-       relative log-RMS from its own baseline is treated as a gain change:
-       its two log-amplitude features are shifted back by the measured
-       deviation and the channel is kept (the other four features are gain
-       invariant).
-    4. ``fast_halt``: a window-level artifact (common-mode coupling above its
-       clean 99.9th percentile, a quarter of channels with a hard flag, or
-       fewer than half the channels usable) multiplies the score by ``penalty`` at once
-       and keeps it there for ``hold`` further windows (fast halt, slow
-       resume), replacing v1's 3-window persistence delay.
-    5. ``ema``: causal exponential smoothing of the (routed) probabilities,
-       reset whenever the channel mask changes.
-    6. ``health``: the score is multiplied by the usable-channel fraction.
+    1. ``detector``: a one-class per-channel fault detector. Label-free
+       statistics per channel (stuck-sample fraction, low-frequency power
+       fraction, DC-to-RMS ratio; extreme-sample excess only with
+       ``rail_mask``) are compared with cuts at the 99.9th percentile of
+       *clean* calibration-subject windows. No fault example sets them.
+    2. ``routing``: flagged channels are masked and the same network is
+       re-queried on the remaining channels (it was trained with random
+       channel masking), so a dead or stuck electrode removes information
+       instead of corrupting the decision.
+    3. ``ema``: causal exponential smoothing of the (routed) probabilities,
+       reset whenever the channel mask changes; the actuated intent is the
+       argmax of the smoothed probabilities.
+    4. ``health``: the score is multiplied by the usable-channel fraction,
+       and below ``min_ok_frac`` usable channels by ``penalty``.
+
+    Options kept as ablations because they did not help on the development
+    protocol (negative results, reported): ``fast_halt`` (window-level
+    artifact penalty with a 2-window hold; better deployment unsafe rate and
+    halt latency but a worse risk-coverage curve), ``dev_mode`` (own-baseline
+    relative-RMS deviation, with gain compensation, masking or a soft
+    penalty), ``rail_mask`` (masking railed channels), ``dispersion`` (gate
+    on across-channel log-RMS spread) and ``combine`` (mixing routed and
+    all-channel confidences).
     """
 
     def __init__(self, detector: bool = True, dev_mode: str = "off", routing: bool = True,
-                 fast_halt: bool = True, ema: bool = True, health: bool = True,
+                 fast_halt: bool = False, ema: bool = True, health: bool = True,
                  rail_mask: bool = False, stuck_min: float = 0.0, hold: int = 2, ema_keep: float = 0.5,
                  penalty: float = 0.2, drop_cut: float = 3.0, dispersion: bool = False,
-                 disp_penalty: float = 0.2, name: str = "limen_v2") -> None:
+                 disp_penalty: float = 0.2, combine: str | None = None, min_ok_frac: float = 0.5,
+                 name: str = "limen_v2") -> None:
+        self.min_ok_frac = min_ok_frac
         self.dispersion, self.disp_penalty = dispersion, disp_penalty
+        if combine not in (None, "min", "agree"):
+            raise ValueError(combine)
+        self.combine = combine
         if dev_mode not in ("off", "comp", "mask", "soft"):
             raise ValueError(dev_mode)
         self.detector, self.dev_mode, self.routing = detector, dev_mode, routing
@@ -371,9 +381,24 @@ class LimenV2(Method):
         self.hold, self.ema_keep, self.penalty, self.drop_cut = hold, ema_keep, penalty, drop_cut
         self.name = name
         self.base_init = None
+        self._dev_frac = None
 
     # -- detector --------------------------------------------------------
+    def _key(self, base_init) -> tuple:
+        return (self.cut.tobytes(), self.rho_cut, None if base_init is None else np.asarray(base_init).tobytes(),
+                self.detector, self.dev_mode, self.rail_mask, self.stuck_min)
+
     def _detect(self, s: StreamSet, base_init):
+        """Memoized per stream: identical detector settings give identical outputs."""
+        cache = s.extra.setdefault("_detect_cache", {})
+        key = self._key(base_init)
+        if key not in cache:
+            out = self._detect_impl(s, base_init)
+            cache[key] = (out, self._dev_frac)
+        out, self._dev_frac = cache[key]
+        return out
+
+    def _detect_impl(self, s: StreamSet, base_init):
         """Return (mask_out [K,T,C], comp [K,T,C] log-gain correction, artifact [K,T])."""
         K, T, C = s.feat.shape[:3]
         if not self.detector:
@@ -401,6 +426,12 @@ class LimenV2(Method):
         return mask_out, comp, artifact
 
     def fit(self, ctx: CalibContext) -> None:
+        self.fit_detector(ctx)
+        cal = np.concatenate([self._score(st, None)[0][0] for st in ctx.streams])
+        self._grid = quantile_grid(cal)
+
+    def fit_detector(self, ctx: CalibContext) -> None:
+        """Set the one-class detector cuts from clean calibration windows only."""
         clean_stats = []
         for st in ctx.streams:
             one = StreamSet(probs=st.probs[:1], feat=st.feat[:1], qual=st.qual[:1], wq=st.wq[:1],
@@ -415,15 +446,23 @@ class LimenV2(Method):
         if ctx.target_shot is not None:
             lr = ctx.target_shot.feat[0, :, :, 0].astype(np.float64)
             self.base_init = np.mean(lr - np.median(lr, axis=-1, keepdims=True), axis=0)
-        cal = np.concatenate([self._score(st, None)[0][0] for st in ctx.streams])
-        self._grid = quantile_grid(cal)
 
     def grid(self):
         return self._grid
 
-    def _score(self, s: StreamSet, base_init):
-        K, T, n = s.probs.shape
-        C = s.feat.shape[2]
+    def routed(self, s: StreamSet, base_init=None):
+        """Detector + routing only: (probs [K,T,n], mask_out [K,T,C], artifact [K,T], need [K,T]).
+
+        Memoized per stream and classifier (the stream's probabilities and
+        model are replaced at every shot level, so the model id is in the key).
+        """
+        cache = s.extra.setdefault("_routed_cache", {})
+        key = self._key(base_init) + (self.routing, id(s.model), id(s.probs))
+        if key not in cache:
+            cache[key] = self._routed_impl(s, base_init)
+        return cache[key]
+
+    def _routed_impl(self, s: StreamSet, base_init=None):
         mask_out, comp, artifact = self._detect(s, base_init)
         mask = ~mask_out
         n_ok = mask.sum(-1)
@@ -438,11 +477,22 @@ class LimenV2(Method):
             f[..., 1] -= comp[need].astype(np.float32)
             probs = probs.copy()
             probs[need] = s.model.predict_proba(f, mask[need].astype(np.float32))
-        bad = n_ok < 0.5 * C
+        return probs, mask_out, artifact, need
+
+    def _score(self, s: StreamSet, base_init):
+        K, T, n = s.probs.shape
+        C = s.feat.shape[2]
+        probs, mask_out, artifact, need = self.routed(s, base_init)
+        mask = ~mask_out
+        n_ok = mask.sum(-1)
+        bad = n_ok < self.min_ok_frac * C
         if self.fast_halt:
             bad = bad | artifact
         out = np.empty_like(probs)
+        out_plain = np.empty_like(probs) if self.combine else None
+        plain = s.probs.astype(np.float64)
         prev = probs[:, 0].copy()
+        prev_plain = plain[:, 0].copy()
         prev_mask = mask[:, 0].copy()
         hold_left = np.zeros(K, np.int64)
         held = np.zeros((K, T), bool)
@@ -451,13 +501,24 @@ class LimenV2(Method):
             if self.ema:
                 changed = (mask[:, t] != prev_mask).any(-1)
                 sm = np.where(changed[:, None], p, self.ema_keep * prev + (1 - self.ema_keep) * p)
+                if out_plain is not None:
+                    prev_plain = self.ema_keep * prev_plain + (1 - self.ema_keep) * plain[:, t] if t else plain[:, 0]
             else:
                 sm = p
+                prev_plain = plain[:, t]
             out[:, t] = sm
+            if out_plain is not None:
+                out_plain[:, t] = prev_plain
             prev, prev_mask = sm, mask[:, t]
             hold_left = np.where(bad[:, t], self.hold, np.maximum(hold_left - 1, 0))
             held[:, t] = bad[:, t] | ((hold_left > 0) & self.fast_halt)
         score = out.max(-1)
+        if self.combine == "min":
+            # routed windows keep the lower of the routed and all-channel confidences
+            score = np.where(need, np.minimum(score, out_plain.max(-1)), score)
+        elif self.combine == "agree":
+            # routed windows whose routed intent differs from the all-channel intent are halved
+            score = np.where(need & (out.argmax(-1) != out_plain.argmax(-1)), 0.5 * score, score)
         if self.health:
             score = score * (n_ok / C)
         if self.dev_mode == "soft":
@@ -474,18 +535,20 @@ class LimenV2(Method):
         return acc, pred[:, None, :]
 
 
+def main_methods() -> list[Method]:
+    """Published baselines, Limen v1 and the final Limen v2."""
+    return [Plain(), MSP(), LAC(), APS(), GateVote(), GateVote(fixed_tau=0.65), LimenV1(), LimenV2()]
+
+
 def default_methods() -> list[Method]:
-    return [
-        Plain(), MSP(), LAC(), APS(), GateVote(), GateVote(fixed_tau=0.65), LimenV1(),
-        LimenV2(),
+    """Main methods plus the Limen v2 ablations (one idea removed or added at a time)."""
+    return main_methods() + [
         LimenV2(routing=False, name="limen_v2-no_routing"),
-        LimenV2(own_baseline=True, name="limen_v2+own_baseline"),
-        LimenV2(own_baseline=True, gain_comp=False, name="limen_v2+own_baseline-no_gain_comp"),
-        LimenV2(rail_mask=True, name="limen_v2+rail_mask"),
-        LimenV2(penalty=0.5, name="limen_v2-penalty05"),
-        LimenV2(hold=0, name="limen_v2-hold0"),
-        LimenV2(fast_halt=False, name="limen_v2-no_fast_halt"),
         LimenV2(ema=False, name="limen_v2-no_ema"),
         LimenV2(health=False, name="limen_v2-no_health"),
-        LimenV2(detector=False, fast_halt=False, health=False, name="limen_v2-ema_only"),
+        LimenV2(detector=False, health=False, name="limen_v2-no_detector"),
+        LimenV2(fast_halt=True, name="limen_v2+fast_halt"),
+        LimenV2(dev_mode="comp", name="limen_v2+own_baseline"),
+        LimenV2(rail_mask=True, name="limen_v2+rail_mask"),
+        LimenV2(dispersion=True, name="limen_v2+dispersion"),
     ]
