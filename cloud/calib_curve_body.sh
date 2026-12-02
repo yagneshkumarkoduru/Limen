@@ -2,6 +2,9 @@
 # PAR, the number of concurrent processes; subjects are dealt round-robin to the processes).
 # Feature files come from the first pilot run via --data-prefix ".../out/feats/<DS>" (lands in $RUN_DATA/<DS>).
 source cloud/common.sh
+# one BLAS/OpenMP pool per process of THREADS threads (run 20261202-061259 oversubscribed: 8 processes each
+# with a BLAS pool of every core)
+export OMP_NUM_THREADS="${THREADS:-1}" OPENBLAS_NUM_THREADS="${THREADS:-1}" MKL_NUM_THREADS="${THREADS:-1}"
 T0=$(date +%s)
 # resume after a spot interruption: folds already written by earlier runs (same fold code) are skipped
 for p in ${RESUME_PREFIXES:-}; do
