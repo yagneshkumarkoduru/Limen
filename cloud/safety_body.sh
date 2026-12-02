@@ -10,7 +10,7 @@ else
   fetch_grabmyo 1; ROOT="$RUN_DATA/grabmyo"
 fi
 python3 -m limen.faultbench.cache --dataset "$DS" --root "$ROOT" --out "$RUN_DATA/fbcache" --seeds $SEEDS \
-  --workers "$NPROC" --rich
+  --workers "${CACHE_WORKERS:-$NPROC}" --rich
 T_CACHE=$(( $(date +%s) - T0 ))
 mkdir -p "$RUN_DATA/certguard" && tar xzf "$RUN_DATA/$CG_TGZ" -C "$RUN_DATA/certguard"
 CG_COMMIT=$(python3 -c "import tarfile; print(tarfile.open('$RUN_DATA/$CG_TGZ').pax_headers.get('comment', 'unknown'))")
