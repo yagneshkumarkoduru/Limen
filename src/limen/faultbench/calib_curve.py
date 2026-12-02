@@ -188,7 +188,7 @@ def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, sho
         test[str(ses)] = res
     out = {"dataset": dataset, "test_subject": target, "seed": seed, "pseudo_targets": pseudo,
            "inner_train": inner_train, "selected": selected, "inner_scores": inner, "test": test,
-           "n_test_windows": int(_test_sel(d1, spec).sum()),
+           "n_test_windows": int(_test_sel(d1, spec).sum()), "environment": _env(),
            "time_s": {"inner_pretrain": round(t_inner_pre, 1), "inner_total": round(t_inner, 1),
                       "total": round(time.time() - t0, 1)}}
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,14 +203,16 @@ def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, sho
 # ---------------------------------------------------------------------------
 
 def _env() -> dict:
-    try:
-        here = Path(__file__).resolve().parent
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=here).stdout.strip()
-    except OSError:
-        commit = ""
+    commit = os.environ.get("CODE_COMMIT", "")
+    if not commit:
+        try:
+            here = Path(__file__).resolve().parent
+            commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=here).stdout.strip()
+        except OSError:
+            commit = ""
     return {"python": sys.version.split()[0], "numpy": np.__version__, "torch": torch.__version__,
             "device": str(DEVICE), "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-            "platform": platform.platform(), "git_commit": commit or os.environ.get("CODE_COMMIT", "unknown")}
+            "platform": platform.platform(), "git_commit": commit or "unknown"}
 
 
 def aggregate(dataset: str, work: Path) -> dict:
@@ -265,7 +267,8 @@ def aggregate(dataset: str, work: Path) -> dict:
                                            "smallest_k_reaching_target": min(reach) if reach else None}
     return {"seeds": seeds, "n_folds": len(folds), "headline": head, "rows": rows,
             "selected_configs": {f"{f['test_subject']}_seed{f['seed']}": f["selected"] for f in folds},
-            "time_s_per_fold": float(np.mean([f["time_s"]["total"] for f in folds])) if folds else None}
+            "time_s_per_fold": float(np.mean([f["time_s"]["total"] for f in folds])) if folds else None,
+            "fold_environments": sorted({json.dumps(f.get("environment", {}), sort_keys=True) for f in folds})}
 
 
 def main() -> int:
@@ -312,7 +315,7 @@ def main() -> int:
         },
         "train_cfg": asdict(DATASET_CFG[args.dataset]["cfg"]),
         "adapt_grid": ADAPT_GRID, "ws_mlp_grid": WS_MLP_GRID, "ws_lda_grid": WS_LDA_GRID,
-        "environment": _env(),
+        "aggregation_environment": _env(),
         **agg,
     }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

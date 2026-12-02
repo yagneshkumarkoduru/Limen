@@ -18,3 +18,6 @@ unpack_db5() {
   tar xzf "$RUN_DATA/ninapro_db5.tgz" -C "$RUN_DATA"
   DB5_ROOT="$RUN_DATA/ninapro_db5/extracted"
 }
+# commit of the shipped code (git archive stores it in the pax header)
+export CODE_COMMIT=$(python3 -c "import tarfile; print(tarfile.open('/opt/run/code.tgz').pax_headers.get('comment', 'unknown'))" 2>/dev/null || echo unknown)
+echo "code commit $CODE_COMMIT"

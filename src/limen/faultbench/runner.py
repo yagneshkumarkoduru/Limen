@@ -362,6 +362,8 @@ def _env() -> dict:
                                     cwd=Path(__file__).resolve().parent).stdout.strip())
     except OSError:
         commit, dirty = "unknown", True
+    if not commit and os.environ.get("CODE_COMMIT"):  # cloud runs ship `git archive` output (no .git)
+        commit, dirty = os.environ["CODE_COMMIT"], False
     return {"python": sys.version.split()[0], "numpy": np.__version__, "torch": torch.__version__,
             "cuda": bool(torch.cuda.is_available()), "device": "cpu", "platform": platform.platform(),
             "processor": platform.processor(), "git_commit": commit, "git_dirty": dirty}
