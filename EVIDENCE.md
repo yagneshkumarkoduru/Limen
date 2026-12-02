@@ -215,6 +215,84 @@ different representation - documented as an open research problem.
 
 ---
 
+## 7b. FaultBench and the few-shot calibration curve (NinaPro DB5, GRABMyo)
+
+### 7b.1 DB5 FaultBench, masked MLP (PARTIAL, MEASURED)
+
+Artifact: `results/faultbench_db5_partial.json` (aggregated with
+`experiments/faultbench_partial.py` from the fold files of a local CPU run
+started 2026-12-01 at commit 05a1cfe; the run was stopped when compute moved
+to AWS). 25 of 30 folds (seeds 0 and 1 complete, seed 2 has 5 of 10
+subjects); the method summary uses the two complete seeds only.
+NinaPro DB5 exercise 2, 18 classes (17 movements + rest), leave-one-subject-out,
+test repetition 6, 250 ms windows every 100 ms, classifier = masked MLP on
+6 features per channel, k = calibration repetitions of the new person.
+
+| k | Clean test accuracy (all 25 folds) | Same, complete seeds 0-1 |
+|---|---|---|
+| 0 | 0.410 | 0.410 |
+| 1 | 0.551 | 0.550 |
+| 5 | 0.638 | 0.636 |
+
+### 7b.2 Calibration curve with a cross-subject encoder (IN PROGRESS)
+
+Code: `src/limen/faultbench/richfeat.py` (multi-scale causal features: the
+250 ms decision window plus the last 1 s of signal, 14 features per channel
+and scale), `encoder.py` (MLP encoder pretrained across subjects with
+per-subject normalization, gain / channel-mask / armband-rotation
+augmentation; calibration by re-normalization, prototypes, fine-tuning, a
+product of experts with a within-subject shrinkage LDA, or an LDA on the
+embedding; within-subject baselines: the same MLP from scratch and a
+shrinkage LDA on the same k repetitions), `calib_curve.py` (nested LOSO:
+per outer fold, calibration settings and baseline settings are chosen per k
+on pseudo-target TRAINING subjects only; the held-out person's test
+repetitions are read once per k and method), `calib_features.py`.
+Tests: `tests/test_calib_curve.py` (causality of the features, nested-protocol
+read count, FaultBench encoder path end to end).
+
+Protocol notes:
+- Zero-shot is reported two ways: strict (global-normalization encoder, no
+  data from the person) and label-free (repetitions 1-5 of the person,
+  without labels, used only for feature standardization).
+- After the first pilot fold (DB5 s1, seed 0) the candidate set was extended
+  with the LDA product-of-experts and embedding-LDA candidates, because the
+  INNER (training-subject) scores showed the within-subject LDA competitive
+  at k >= 3 (also seen in the GRABMyo pilot fold's inner scores). Candidates
+  are still chosen per fold by inner validation only. Pilot fold results are
+  not part of the reported numbers; every reported fold was recomputed at
+  commit 43c9277 or later with the same fold code.
+- GRABMyo: pretraining uses sessions 1-3 of the training subjects; the
+  person is calibrated with session-1 repetitions and scored on session-1
+  repetitions 6-7 (within day) and on sessions 2 and 3 (cross-day).
+
+AWS runs (us-east-1; spot prices from `describe-spot-price-history` at
+launch, on-demand g4dn.xlarge 0.526 USD/h list price):
+
+| Run ID | Purpose | Instance | Price/h | Outcome |
+|---|---|---|---|---|
+| 20261202-051917-limen-calib | pilot: features DB5 + GRABMyo sessions 1-3 | g4dn.xlarge spot | 0.2031 | features built and synced (DB5 3-5 s per subject, GRABMyo 32-38 s per subject-session with 4 workers); spot interruption before the fold timing |
+| 20261202-054920-limen-calib | pilot 2: fold timing | g4dn.xlarge on-demand | 0.526 | DB5 fold 362 s, GRABMyo fold 588 s (T4, 13 candidates) |
+| 20261202-060739-limen-calib | DB5 batch, 10 subjects x 5 seeds | g4dn.xlarge on-demand | 0.526 | running (about 4.2 min per fold, 3 processes) |
+| 20261202-060948-limen-calib | GRABMyo seed 0 on CPU | c7a.8xlarge spot | 0.5266 | failed at setup: pip could not replace Debian typing_extensions (fixed with a venv, e46c7f2) |
+| 20261202-061259-limen-calib | GRABMyo seed 0 on CPU | c7a.8xlarge spot | 0.5266 | stopped after 95 min with no fold (BLAS oversubscription likely; thread caps added); replaced by a GPU shard |
+| 20261202-072307-limen-calib | GRABMyo seed 1 | g4dn.xlarge spot | 0.2021 | spot-interrupted one minute after boot |
+| 20261202-072334-limen-calib | GRABMyo seed 2 | g4dn.xlarge spot | 0.2021 | running (about 7.4 min per fold, 3 processes) |
+| 20261202-073456-limen-calib | GRABMyo seed 1 | g4dn.xlarge spot | 0.2021 | running |
+| 20261202-074731-limen-calib | GRABMyo seed 0 | g4dn.xlarge spot | 0.2021 | running |
+
+Estimated spend for these runs: about 7 USD (pilots 0.26, DB5 batch about
+2.0, CPU attempts 0.87, GRABMyo GPU shards about 3.6). Actual spend and the
+curve numbers are added when the runs end. GPU spot capacity in the default
+subnet was repeatedly unavailable and the account's on-demand G-instance
+vCPU quota (64) was full, which forced the CPU attempt.
+
+Remaining: aggregate the folds into `results/calib_curve_db5.json` and
+`results/calib_curve_grabmyo.json`, pick k (smallest k reaching 80%, else
+k = 5), then the FaultBench safety re-run with the calibrated encoder
+(`cloud/entry_safety_<dataset>.sh`, Limen gate and CertGuard rows in one run).
+
+---
+
 ## 8. What is NOT yet demonstrated
 
 - Embedded timing on any MCU hardware (Cortex-M class or otherwise)

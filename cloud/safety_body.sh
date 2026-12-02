@@ -2,6 +2,7 @@
 # which sets DS, K, SEEDS, CURVE (calibration-curve result JSON in this repo) and CG_TGZ (basename of the
 # CertGuard `git archive` fetched with --data)).
 source cloud/common.sh
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2  # matches --threads 2 per worker
 T0=$(date +%s)
 if [ "$DS" = db5 ]; then
   unpack_db5; ROOT="$DB5_ROOT"
