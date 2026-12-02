@@ -407,6 +407,7 @@ DATASET_VERSIONS = {
     "grabmyo": "GRABMyo 1.1.0 (PhysioNet, physionet-open/grabmyo/1.1.0), session 1",
     "uci": "UCI sEMG for Basic Hand Movements, Database 1 (DOI 10.24432/C5TK53)",
     "db5dev": "NinaPro DB5 preprocessed, exercise 2; DEVELOPMENT protocol (test repetition 5)",
+    "hyser": "Hyser PR 2.0.0 (PhysioNet, physionet-open/hd-semg/2.0.0), dynamic trials, 64-channel subset",
 }
 
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .data import SPECS, load_db5_subject, load_grabmyo_subject, load_uci_subject
+from .data import SPECS, load_db5_subject, load_grabmyo_subject, load_hyser_subject, load_uci_subject
 from .richfeat import N_RICH, N_SCALES, trial_rich_windows
 
 CONTEXT_S = 1.0
@@ -33,6 +33,8 @@ def build(dataset: str, root: str, out: str, subject: str, session: int) -> str:
         trials = load_db5_subject(Path(root), subject)
     elif dataset == "grabmyo":
         trials = load_grabmyo_subject(Path(root), subject, session=session)
+    elif dataset == "hyser":
+        trials = load_hyser_subject(Path(root), subject, session=session)
     else:
         trials = load_uci_subject(Path(root), subject)
     F, LAB, REP, TR, TEND = [], [], [], [], []
@@ -52,7 +54,7 @@ def build(dataset: str, root: str, out: str, subject: str, session: int) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", required=True, choices=["db5", "grabmyo", "uci"])
+    ap.add_argument("--dataset", required=True, choices=["db5", "grabmyo", "uci", "hyser"])
     ap.add_argument("--root", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--sessions", type=int, nargs="+", default=[1])

@@ -64,6 +64,7 @@ DATASET_CFG = {
     "db5": dict(n_pseudo=3, cfg=TrainCfg(epochs=40, rot_groups=(tuple(range(8)), tuple(range(8, 16))))),
     "grabmyo": dict(n_pseudo=5, cfg=TrainCfg(epochs=15, batch=1024, max_windows_per_subject=3000)),
     "uci": dict(n_pseudo=1, cfg=TrainCfg(epochs=40)),
+    "hyser": dict(n_pseudo=3, cfg=TrainCfg(epochs=40)),
 }
 
 

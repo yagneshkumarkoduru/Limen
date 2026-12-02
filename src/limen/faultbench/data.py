@@ -96,9 +96,24 @@ UCI_SPEC = DatasetSpec(
 # DB5 with repetition 5 as the test repetition (shots from 1-4); repetition 6
 # of the held-out subject is never read in this variant, and it is the test
 # repetition of the reported ``db5`` protocol.
+# Hyser PR (Jiang et al., IEEE TBME 2021; PhysioNet hd-semg 2.0.0, ODC-BY 1.0): 20 subjects, 2 days,
+# 34 gestures, four 8x8 arrays at 2048 Hz. Used here: the 1 s "dynamic" trials of the pattern-recognition
+# set (preprocessed files), repetition = order of a gesture's trial within the session, and a 64-channel
+# subset (rows and columns 1, 3, 5, 7 of every array) to keep the per-channel feature vector tractable.
+HYSER_SPEC = DatasetSpec(
+    name="hyser",
+    fs=2048.0,
+    n_channels=64,
+    class_names=tuple(f"g{i}" for i in range(1, 35)),
+    rest_class=None,
+    subjects=tuple(f"s{i:02d}" for i in range(1, 21)),
+    test_reps=(5, 6),
+    shot_reps=(1, 2, 3, 4),
+)
+
 DB5DEV_SPEC = dataclasses.replace(DB5_SPEC, name="db5dev", test_reps=(5,), shot_reps=(1, 2, 3, 4))
 
-SPECS = {s.name: s for s in (DB5_SPEC, DB5DEV_SPEC, GRABMYO_SPEC, UCI_SPEC)}
+SPECS = {s.name: s for s in (DB5_SPEC, DB5DEV_SPEC, GRABMYO_SPEC, UCI_SPEC, HYSER_SPEC)}
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +162,7 @@ def load_db5_subject(root: Path, subject: str) -> list[Trial]:
 # GRABMyo (WFDB format 16)
 # ---------------------------------------------------------------------------
 
-_HEA_SIGNAL = re.compile(r"^(\S+)\s+16\s+([0-9.eE+-]+)\((-?\d+)\)/mV\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)")
+_HEA_SIGNAL = re.compile(r"^(\S+)\s+16\s+([0-9.eE+-]+)\((-?\d+)\)/m?V\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)")
 
 
 def read_wfdb16(hea_path: Path) -> tuple[NDArray[np.float32], list[str], float]:
@@ -209,6 +224,23 @@ def load_uci_subject(root: Path, subject: str) -> list[Trial]:
         for g, ch1, ch2 in per_gesture:
             emg = (np.stack([ch1[t], ch2[t]], axis=1) * 1e6).astype(np.float32)  # volts -> microvolts
             trials.append(Trial(emg=emg, labels=np.full(emg.shape[0], g, np.int16), rep=t + 1, fs=UCI_SPEC.fs))
+    return trials
+
+
+HYSER_CHANNELS = tuple(f"{a}-{i}-{j}" for a in ("ED", "EP", "FD", "FP") for i in (1, 3, 5, 7) for j in (1, 3, 5, 7))
+
+
+def load_hyser_subject(root: Path, subject: str, session: int = 1) -> list[Trial]:
+    folder = Path(root) / "pr_dataset" / f"subject{int(subject[1:]):02d}_session{session}"
+    labels = [int(x) for x in (folder / "label_dynamic.txt").read_text().strip().split(",")]
+    seen: dict[int, int] = {}
+    trials: list[Trial] = []
+    for i, g in enumerate(labels):
+        seen[g] = seen.get(g, 0) + 1
+        phys, names, fs = read_wfdb16(folder / f"dynamic_preprocess_sample{i + 1}.hea")
+        cols = [names.index(ch) for ch in HYSER_CHANNELS]
+        emg = np.ascontiguousarray(phys[:, cols], dtype=np.float32)
+        trials.append(Trial(emg=emg, labels=np.full(emg.shape[0], g - 1, np.int16), rep=seen[g], fs=fs))
     return trials
 
 
