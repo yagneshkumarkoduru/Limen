@@ -160,10 +160,23 @@ def _mlp_shot(model, spec, td: dict, k: int, fit_feat, fit_label):
     return model.finetune(td["clean_feat"][sel], td["clean_label"][sel].astype(np.int64), fit_feat, fit_label)
 
 
+def _drop_reps(st: StreamSet, reps) -> StreamSet:
+    """The calibration stream without the given repetitions (whole trials)."""
+    keep = ~np.isin(st.extra["rep"], reps)
+    extra = {k: (v[:, keep] if k == "ftype" else v[keep] if k == "rep" else v) for k, v in st.extra.items()
+             if not k.startswith("_")}
+    return StreamSet(probs=None, feat=st.feat[:, keep], qual=st.qual[:, keep], wq=st.wq[:, keep],
+                     label=st.label[keep], trial=st.trial[keep], t_end=st.t_end[keep], post=st.post[:, keep],
+                     fmask=st.fmask[:, keep], extra=extra)
+
+
 def _evaluate(dataset: str, cache_p: Path, test_subject: str, seed: int, shots: list[int], plugin: str | None,
-              cal_subj: list[str], fit_subj: list[str], get_model, view) -> tuple[list, dict]:
+              cal_subj: list[str], fit_subj: list[str], get_model, view,
+              holdout_cal_shots: bool = False) -> tuple[list, dict]:
     """Score every method on the test subject; get_model(k, td) gives the classifier for shot level k and
-    view(model, stream) the classifier used on a calibration subject's stream."""
+    view(model, stream) the classifier used on a calibration subject's stream. With holdout_cal_shots, a
+    calibration subject's own first k repetitions (used by view to calibrate its classifier) are removed
+    from its stream before thresholds are chosen, so thresholds are never set on in-sample windows."""
     spec = SPECS[dataset]
     cal_streams = [_cal_stream(_load(cache_p, dataset, s)) for s in cal_subj]
     td = _load(cache_p, dataset, test_subject)
@@ -177,6 +190,7 @@ def _evaluate(dataset: str, cache_p: Path, test_subject: str, seed: int, shots: 
     C = test.feat.shape[2]
     rows = []
     info = {"cal_subjects": cal_subj, "fit_subjects": fit_subj, "shots": {}}
+    all_cal = cal_streams
     for k in shots:
         m_k = get_model(k, td)
         if k > 0:
@@ -189,8 +203,13 @@ def _evaluate(dataset: str, cache_p: Path, test_subject: str, seed: int, shots: 
                 fmask=np.zeros((1, int(sel.sum()), C), bool), model=m_k)
         else:
             shot_stream = None
+        views = [view(m_k, st) for st in all_cal]
+        cal_streams = ([_drop_reps(st, spec.shot_reps[:k]) for st in all_cal] if holdout_cal_shots and k > 0
+                       else all_cal)
+        for st, vm in zip(cal_streams, views):
+            st.model = vm
+        test.model = m_k
         for st in cal_streams + [test]:
-            st.model = m_k if st is test else view(m_k, st)
             st.probs = st.model.predict_proba(st.feat)
             st.extra.pop("_routed_cache", None)  # routed outputs depend on the shot's classifier
         cal_acc = float(np.mean(np.concatenate([st.correct()[0] for st in cal_streams])))
@@ -280,8 +299,10 @@ def _run_fold_encoder(dataset, cache_p, out_path, test_subject, seed, shots, plu
             norm_cache[key] = adapt(pre, st.feat[0][sel], st.label[sel], ac, base_seed + 17 * k + 5)
         return norm_cache[key]
 
-    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj, get_model_k, view)
+    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj, get_model_k, view,
+                           holdout_cal_shots=True)
     info["classifier"] = "encoder"
+    info["cal_threshold_windows"] = "calibration subjects exclude their own first k repetitions at k > 0"
     info["adapt_configs"] = {str(k): _encoder_selected(adapt_configs, test_subject, seed, k) for k in shots if k > 0}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"dataset": dataset, "test_subject": test_subject, "seed": seed,
