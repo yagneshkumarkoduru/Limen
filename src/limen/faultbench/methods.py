@@ -24,9 +24,21 @@ Baselines (published methods):
   confidence times a rule-based window credibility, two-band hysteresis
   (gap 0.30) with a 3-window persistence before SAFE_HALT.
 
-In-house:
+Limen envelopes (ours as a combination; the components have prior art):
 
-- ``limen_v2``: the fault-aware Limen envelope (see :class:`LimenV2`).
+- ``limen_v2``: the fault-aware Limen envelope (see :class:`LimenV2`). Its
+  per-channel one-class fault detection and the masking of flagged channels
+  follow prior sEMG sensor-fault work: Huang, Zhang, Sun, He, J. Neural Eng.
+  7(5), 2010 (abnormal-channel detection and classifier re-selection);
+  Zhang & Huang, JNER 12:18, 2015 (real-time sensor fault-tolerant module);
+  Fraser et al., IEEE TIM 63(12), 2014 (one-class EMG quality); and
+  ModDrop (Neverova et al., TPAMI 2016) for training one network that runs
+  on any channel subset. Closest recent work: QA-CMIF (Tao et al., 2026,
+  arXiv 2611.20124), per-channel reliability gating with repair.
+- ``limen_v2+xpred``: adds the cross-channel consensus detector (see
+  :func:`xpred_fit`): a channel is flagged when its log-amplitude features
+  disagree with the median of the predictions from every other channel.
+  Label-free, fitted on clean calibration-subject windows only.
 """
 
 from __future__ import annotations
@@ -273,6 +285,39 @@ class LimenV1(Method):
 # Limen v2 (fault-aware envelope)
 # ---------------------------------------------------------------------------
 
+XP_IDX = (0, 1)  # log RMS and log waveform length of the decision window
+
+
+def xpred_fit(clean_feats: list) -> tuple:
+    """Pairwise linear predictors of channel c's log-amplitude features from channel j's, pooled over the
+    clean windows of the calibration subjects: y_c ~ a[c, j] y_j + b[c, j], per feature."""
+    Y = np.concatenate([np.asarray(f, np.float64)[..., XP_IDX] for f in clean_feats])  # [N, C, d]
+    ym = Y.mean(0)
+    Yc = Y - ym
+    var = (Yc * Yc).mean(0)
+    cov = np.einsum("ncd,njd->cjd", Yc, Yc) / len(Y)
+    a = cov / (var[None, :, :] + 1e-9)
+    b = ym[:, None, :] - a * ym[None, :, :]
+    return a, b
+
+
+def xpred_residual(feat: NDArray, a: NDArray, b: NDArray, chunk: int = 4096) -> NDArray:
+    """Residual of each channel against the MEDIAN of its predictions from every other channel
+    ([..., C, d]). The median keeps one or a few faulty channels from corrupting the others' scores."""
+    y = np.asarray(feat, np.float64)[..., XP_IDX]
+    shape = y.shape
+    y = y.reshape(-1, *shape[-2:])
+    C = shape[-2]
+    off = ~np.eye(C, dtype=bool)
+    out = np.empty_like(y)
+    for i in range(0, len(y), chunk):
+        yy = y[i : i + chunk]
+        pred = a[None] * yy[:, None, :, :] + b[None]  # [n, C(c), C(j), d]
+        pred = pred[:, off].reshape(len(yy), C, C - 1, -1)
+        out[i : i + chunk] = yy - np.median(pred, axis=2)
+    return out.reshape(shape)
+
+
 def channel_stats(s: StreamSet, base_init: NDArray | None = None, beta: float = 0.02,
                   dev_cut: float | None = None, other_cut: NDArray | None = None):
     """Per-channel anomaly statistics, including the own-baseline deviation.
@@ -365,7 +410,9 @@ class LimenV2(Method):
                  rail_mask: bool = False, stuck_min: float = 0.0, hold: int = 2, ema_keep: float = 0.5,
                  penalty: float = 0.2, drop_cut: float = 3.0, dispersion: bool = False,
                  disp_penalty: float = 0.2, combine: str | None = None, min_ok_frac: float = 0.5,
-                 name: str = "limen_v2") -> None:
+                 xpred: bool = False, onecls: bool = True, name: str = "limen_v2") -> None:
+        self.xpred, self.onecls = xpred, onecls
+        self.xp_cut, self.xp_off = None, None
         self.min_ok_frac = min_ok_frac
         self.dispersion, self.disp_penalty = dispersion, disp_penalty
         if combine not in (None, "min", "agree"):
@@ -386,7 +433,8 @@ class LimenV2(Method):
     # -- detector --------------------------------------------------------
     def _key(self, base_init) -> tuple:
         return (self.cut.tobytes(), self.rho_cut, None if base_init is None else np.asarray(base_init).tobytes(),
-                self.detector, self.dev_mode, self.rail_mask, self.stuck_min)
+                self.detector, self.dev_mode, self.rail_mask, self.stuck_min, self.xpred, self.onecls,
+                self.xp_cut, None if self.xp_off is None else self.xp_off.tobytes())
 
     def _detect(self, s: StreamSet, base_init):
         """Memoized per stream: identical detector settings give identical outputs."""
@@ -408,6 +456,10 @@ class LimenV2(Method):
         cut[1] = max(cut[1], self.stuck_min)
         hard_idx = [0, 1, 2, 3] if self.rail_mask else [1, 2, 3]  # q_ext (railing) is soft by default
         hard = (stats[..., hard_idx] > cut[None, None, None, hard_idx]).any(-1)
+        if not self.onecls:
+            hard = np.zeros_like(hard)
+        if self.xpred:
+            hard = hard | (self._xp_score(s.feat) > self.xp_cut)
         dev = stats[..., 4] if self.own_baseline else np.zeros((K, T, C))
         dev_flag = np.abs(dev) > cut[4]
         comp = np.zeros((K, T, C))
@@ -427,7 +479,9 @@ class LimenV2(Method):
 
     def fit(self, ctx: CalibContext) -> None:
         self.fit_detector(ctx)
-        cal = np.concatenate([self._score(st, None)[0][0] for st in ctx.streams])
+        if self.xpred:
+            self.fit_xpred(ctx)
+        cal = np.concatenate([self._cal_score(st) for st in ctx.streams])
         self._grid = quantile_grid(cal)
 
     def fit_detector(self, ctx: CalibContext) -> None:
@@ -446,6 +500,33 @@ class LimenV2(Method):
         if ctx.target_shot is not None:
             lr = ctx.target_shot.feat[0, :, :, 0].astype(np.float64)
             self.base_init = np.mean(lr - np.median(lr, axis=-1, keepdims=True), axis=0)
+
+    def _xp_score(self, feat: NDArray) -> NDArray:
+        """Per-channel consensus score [..., C]: max over the features of |residual - own offset| / scale."""
+        r = xpred_residual(feat, self.xp_a, self.xp_b)
+        if self.xp_off is not None:
+            r = r - self.xp_off
+        return np.max(np.abs(r) / self.xp_scale, axis=-1)
+
+    def fit_xpred(self, ctx: CalibContext) -> None:
+        """Fit the consensus predictors and the 99.9th-percentile cut on clean calibration windows. When the
+        person's k calibration repetitions exist, every subject's residual is centred on its own clean median
+        (the person's from those repetitions, labels unused); at k = 0 nobody is centred, so the cut is set
+        under the same conditions it is used in."""
+        clean = [st.feat[0] for st in ctx.streams]
+        self.xp_a, self.xp_b = xpred_fit(clean)
+        centre = ctx.target_shot is not None
+        res = []
+        for f in clean:
+            r = xpred_residual(f, self.xp_a, self.xp_b)
+            res.append(r - np.median(r, axis=0) if centre else r)
+        R = np.concatenate(res)
+        self.xp_scale = 1.4826 * np.median(np.abs(R - np.median(R, axis=0)), axis=0) + 1e-6  # [C, d]
+        self.xp_off = None
+        sc = np.concatenate([np.max(np.abs(r) / self.xp_scale, axis=-1).ravel() for r in res])
+        self.xp_cut = float(np.quantile(sc, 0.999))
+        if centre:
+            self.xp_off = np.median(xpred_residual(ctx.target_shot.feat[0], self.xp_a, self.xp_b), axis=0)
 
     def grid(self):
         return self._grid
@@ -529,6 +610,18 @@ class LimenV2(Method):
         score = np.where(held, self.penalty * score, score)
         return score, out.argmax(-1)
 
+    def _cal_score(self, st: StreamSet) -> NDArray:
+        """Clean-condition score of a calibration subject; with the consensus detector at k > 0 its residual is
+        centred on that subject's own clean median, as the person's is at deployment."""
+        if not self.xpred or self.xp_off is None:
+            return self._score(st, None)[0][0]
+        keep = self.xp_off
+        self.xp_off = np.median(xpred_residual(st.feat[0], self.xp_a, self.xp_b), axis=0)
+        try:
+            return self._score(st, None)[0][0]
+        finally:
+            self.xp_off = keep
+
     def decide(self, s):
         score, pred = self._score(s, self.base_init)
         acc = score[:, None, :] >= self._grid[None, :, None]
@@ -551,4 +644,6 @@ def default_methods() -> list[Method]:
         LimenV2(dev_mode="comp", name="limen_v2+own_baseline"),
         LimenV2(rail_mask=True, name="limen_v2+rail_mask"),
         LimenV2(dispersion=True, name="limen_v2+dispersion"),
+        LimenV2(xpred=True, name="limen_v2+xpred"),
+        LimenV2(xpred=True, onecls=False, name="limen_v2-onecls+xpred"),
     ]

@@ -120,10 +120,30 @@ def test_faultbench_runner_encoder_path_end_to_end(tmp_path, monkeypatch):
     sel.write_text(json.dumps({"selected_configs": {"female_1_seed0": {
         "1": {"calibrated": {"config": {"kind": "ft_lda", "lr": 1e-3, "steps": 5, "replay": 0.5,
                                          "shrink": 0.5, "w": 1.0}}}}}}))
-    msg = runner.run_fold("uci", str(tmp_path / "cache"), str(tmp_path / "work"), "female_1", 0, [0, 1], "main", 1,
+    msg = runner.run_fold("uci", str(tmp_path / "cache"), str(tmp_path / "work"), "female_1", 0, [0, 1], "full", 1,
                           classifier="encoder", adapt_configs=str(sel))
     assert "female_1_seed0" in msg
     out = json.loads((tmp_path / "work" / "folds" / "uci_female_1_seed0.json").read_text())
     assert out["info"]["classifier"] == "encoder"
     assert {r["shot"] for r in out["rows"]} == {0, 1}
-    assert {"limen_v2", "plain"} <= {r["method"] for r in out["rows"]}
+    assert {"limen_v2", "plain", "limen_v2+xpred", "limen_v2-onecls+xpred"} <= {r["method"] for r in out["rows"]}
+
+
+def test_xpred_consensus_flags_the_drifting_channel_only():
+    from limen.faultbench.methods import xpred_fit, xpred_residual
+
+    rng = np.random.default_rng(5)
+    T, C = 4000, 8
+    effort = rng.normal(0, 1, (T, 1))
+    pattern = rng.normal(0, 0.5, (1, C))
+    feat = np.zeros((T, C, 6))
+    feat[..., 0] = effort + pattern + 0.1 * rng.standard_normal((T, C))
+    feat[..., 1] = feat[..., 0] - 1.0 + 0.1 * rng.standard_normal((T, C))
+    a, b = xpred_fit([feat[:2000]])
+    clean = np.abs(xpred_residual(feat[2000:], a, b)).max(-1)
+    bad = feat[2000:].copy()
+    bad[:, 3, :2] += np.log(4.0)  # gain x4 on channel 3 only
+    r = np.abs(xpred_residual(bad, a, b)).max(-1)
+    cut = np.quantile(clean, 0.999)
+    assert np.mean(r[:, 3] > cut) > 0.95
+    assert np.mean(np.delete(r, 3, axis=1) > cut) < 0.01
