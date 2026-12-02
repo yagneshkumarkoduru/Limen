@@ -74,7 +74,7 @@ def _cal_stream(d: dict) -> StreamSet:
         trial=d["clean_trial"].astype(np.int64), t_end=d["clean_t_end"],
         post=np.stack([np.zeros(T, bool), d["aug_post"]]),
         fmask=np.stack([np.zeros_like(d["aug_fmask"]), d["aug_fmask"]]),
-        extra={"ftype": np.stack([np.full(T, -1, np.int16), d["aug_ftype"]])},
+        extra={"ftype": np.stack([np.full(T, -1, np.int16), d["aug_ftype"]]), "rep": d["clean_rep"]},
     )
 
 
@@ -239,7 +239,7 @@ def _run_fold_encoder(dataset, cache_p, out_path, test_subject, seed, shots, plu
     """FaultBench fold with the cross-subject encoder (pretrained on FIT subjects, per-subject normalization)
     calibrated with the configuration the nested calibration-curve run selected for this fold."""
     from .calib_curve import DATASET_CFG
-    from .encoder import adapt, pretrain, subject_stats
+    from .encoder import adapt, pretrain
 
     spec = SPECS[dataset]
     cfg = DATASET_CFG[dataset]["cfg"]
@@ -260,15 +260,27 @@ def _run_fold_encoder(dataset, cache_p, out_path, test_subject, seed, shots, plu
         ac = _encoder_selected(adapt_configs, test_subject, seed, k)
         return adapt(pre, td["clean_feat"][sel], td["clean_label"][sel].astype(np.int64), ac, base_seed + 17 * k + 3)
 
-    def view(m, st):
-        if m.norm == "global":
-            return m
-        key = id(st)
-        if key not in norm_cache:
-            norm_cache[key] = subject_stats(st.feat[0])  # the calibration subject's own clean windows
-        return m.for_subject(*norm_cache[key])
+    cur_k = {}
 
-    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj, get_model, view)
+    def get_model_k(k, td):
+        cur_k["k"] = k
+        return get_model(k, td)
+
+    def view(m, st):
+        """A calibration subject gets the same calibration procedure with ITS OWN first k repetitions
+        (labelled, as every calibration subject is a training subject), so the deployment threshold is
+        chosen on classifiers built the way the test subject's is."""
+        k = cur_k["k"]
+        if k == 0 or m.norm == "global":
+            return m
+        key = (id(st), k)
+        if key not in norm_cache:
+            sel = np.isin(st.extra["rep"], spec.shot_reps[:k])
+            ac = _encoder_selected(adapt_configs, test_subject, seed, k)
+            norm_cache[key] = adapt(pre, st.feat[0][sel], st.label[sel], ac, base_seed + 17 * k + 5)
+        return norm_cache[key]
+
+    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj, get_model_k, view)
     info["classifier"] = "encoder"
     info["adapt_configs"] = {str(k): _encoder_selected(adapt_configs, test_subject, seed, k) for k in shots if k > 0}
     out_path.parent.mkdir(parents=True, exist_ok=True)

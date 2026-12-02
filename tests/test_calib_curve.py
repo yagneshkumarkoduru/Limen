@@ -62,7 +62,10 @@ def test_nested_fold_runs_and_never_reads_target_test_reps(tmp_path, monkeypatch
     small = encoder.TrainCfg(hidden=32, emb=16, epochs=2, rot_groups=(tuple(range(8)), tuple(range(8, 16))))
     monkeypatch.setitem(calib_curve.DATASET_CFG, "db5", dict(n_pseudo=2, cfg=small))
     monkeypatch.setattr(calib_curve, "ADAPT_GRID", [{"kind": "norm_only"}, {"kind": "proto", "tau": 10.0, "lam": 0.5},
-                                                    {"kind": "ft", "lr": 1e-3, "steps": 5, "replay": 0.5}])
+                                                    {"kind": "ft", "lr": 1e-3, "steps": 5, "replay": 0.5},
+                                                    {"kind": "ft_lda", "lr": 1e-3, "steps": 5, "replay": 0.0,
+                                                     "shrink": 0.5, "w": 1.0},
+                                                    {"kind": "emb_lda", "shrink": 0.5, "w": 1.0}])
     monkeypatch.setattr(calib_curve, "WS_MLP_GRID", [{"kind": "ws_mlp", "steps": 5, "wd": 1e-4}])
     monkeypatch.setattr(calib_curve, "WS_LDA_GRID", [{"kind": "ws_lda", "shrink": 0.5}])
 
@@ -115,7 +118,8 @@ def test_faultbench_runner_encoder_path_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setitem(calib_curve.DATASET_CFG, "uci", dict(n_pseudo=1, cfg=encoder.TrainCfg(hidden=32, emb=16, epochs=2)))
     sel = tmp_path / "sel.json"
     sel.write_text(json.dumps({"selected_configs": {"female_1_seed0": {
-        "1": {"calibrated": {"config": {"kind": "ft", "lr": 1e-3, "steps": 5, "replay": 0.5}}}}}}))
+        "1": {"calibrated": {"config": {"kind": "ft_lda", "lr": 1e-3, "steps": 5, "replay": 0.5,
+                                         "shrink": 0.5, "w": 1.0}}}}}}))
     msg = runner.run_fold("uci", str(tmp_path / "cache"), str(tmp_path / "work"), "female_1", 0, [0, 1], "main", 1,
                           classifier="encoder", adapt_configs=str(sel))
     assert "female_1_seed0" in msg

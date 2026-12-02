@@ -259,6 +259,12 @@ ADAPT_GRID: list[dict] = (
     + [{"kind": "proto", "tau": t, "lam": l} for t in (10.0, 30.0) for l in (0.0, 0.5)]
     + [{"kind": "ft", "lr": lr, "steps": st, "replay": rp} for lr in (3e-4, 1e-3) for st in (200, 600)
        for rp in (0.0, 0.5)]
+    # added after pilot fold db5/s1/seed0, whose INNER (training-subject) scores showed the within-subject
+    # LDA competitive with fine-tuning at k >= 3: product-of-experts of the fine-tuned encoder and a
+    # within-subject LDA, and an LDA on the pretrained embedding (optionally times the pretrained head)
+    + [{"kind": "ft_lda", "lr": 3e-4, "steps": 400, "replay": 0.0, "shrink": g, "w": w} for g in (0.1, 0.5)
+       for w in (0.5, 1.0)]
+    + [{"kind": "emb_lda", "shrink": g, "w": w} for g in (0.1, 0.5) for w in (0.0, 1.0)]
 )
 
 
@@ -266,8 +272,17 @@ def cfg_name(c: dict) -> str:
     return "|".join(f"{k}={v}" for k, v in c.items())
 
 
-def adapt(model: EncoderModel, shot_feat: NDArray, shot_label: NDArray, ac: dict, seed: int) -> EncoderModel:
+def adapt(model: EncoderModel, shot_feat: NDArray, shot_label: NDArray, ac: dict, seed: int):
     mu, sd = subject_stats(shot_feat)
+    if ac["kind"] == "ft_lda":
+        enc = adapt(model, shot_feat, shot_label, {"kind": "ft", "lr": ac["lr"], "steps": ac["steps"],
+                                                   "replay": ac["replay"]}, seed)
+        lda = ShrinkageLDA(ac["shrink"]).fit(shot_feat, shot_label, model.K)
+        return BlendModel(enc, lda, float(ac["w"]))
+    if ac["kind"] == "emb_lda":
+        m = model.for_subject(mu, sd)
+        e = m.embed(shot_feat).cpu().numpy()
+        return EmbLDAModel(m, ShrinkageLDA(ac["shrink"]).fit(e[:, None, :], shot_label, model.K), float(ac["w"]))
     if ac["kind"] == "norm_only":
         return model.for_subject(mu, sd)
     if ac["kind"] == "proto":
@@ -399,13 +414,64 @@ class ShrinkageLDA:
 def build_candidate(kind_cfg: dict, pre: EncoderModel | None, shot_feat: NDArray, shot_label: NDArray,
                     n_classes: int, cfg: TrainCfg, seed: int):
     k = kind_cfg["kind"]
-    if k in ("norm_only", "proto", "ft"):
+    if k in ("norm_only", "proto", "ft", "ft_lda", "emb_lda"):
         return adapt(pre, shot_feat, shot_label, kind_cfg, seed)
     if k == "ws_mlp":
         return train_within_mlp(shot_feat, shot_label, n_classes, cfg, kind_cfg, seed)
     if k == "ws_lda":
         return ShrinkageLDA(kind_cfg["shrink"]).fit(shot_feat, shot_label, n_classes)
     raise ValueError(kind_cfg)
+
+
+class BlendModel:
+    """Product of experts: log p = log p_encoder + w log p_lda (LDA on the same standardized features).
+    A channel-masked query (FaultBench routing) uses the encoder alone, since the LDA cannot drop channels."""
+
+    def __init__(self, enc: EncoderModel, lda: "ShrinkageLDA", w: float) -> None:
+        self.enc, self.lda, self.w = enc, lda, w
+        self.mu, self.sd, self.K, self.norm = enc.mu, enc.sd, enc.K, enc.norm
+
+    def predict_proba(self, feat: NDArray, mask: NDArray | None = None) -> NDArray[np.float32]:
+        pe = self.enc.predict_proba(feat, mask)
+        if mask is not None and not np.all(mask):
+            return pe
+        shape = feat.shape[:-2]
+        pl = self.lda.predict_proba(np.asarray(feat).reshape(-1, *feat.shape[-2:])).reshape(*shape, self.K)
+        lp = np.log(pe + 1e-12) + self.w * np.log(pl + 1e-12)
+        lp -= lp.max(-1, keepdims=True)
+        p = np.exp(lp)
+        return (p / p.sum(-1, keepdims=True)).astype(np.float32)
+
+
+class EmbLDAModel:
+    """LDA on the pretrained embedding of the person's k repetitions; log p = log p_lda + w log p_head."""
+
+    def __init__(self, enc: EncoderModel, lda: "ShrinkageLDA", w: float) -> None:
+        self.enc, self.lda, self.w = enc, lda, w
+        self.mu, self.sd, self.K, self.norm = enc.mu, enc.sd, enc.K, enc.norm
+
+    @torch.no_grad()
+    def predict_proba(self, feat: NDArray, mask: NDArray | None = None, batch: int = 16384) -> NDArray[np.float32]:
+        e = self.enc
+        shape = feat.shape[:-2]
+        X = np.ascontiguousarray(np.asarray(feat).reshape(-1, e.C, e.F), dtype=np.float32)
+        M = np.ones((X.shape[0], e.C), np.float32) if mask is None else np.ascontiguousarray(
+            np.asarray(mask).reshape(-1, e.C), dtype=np.float32)
+        mu, sd = torch.from_numpy(e.mu).to(DEVICE), torch.from_numpy(e.sd).to(DEVICE)
+        out = np.empty((X.shape[0], e.K), np.float32)
+        e.net.eval()
+        for i in range(0, X.shape[0], batch):
+            f = torch.from_numpy(X[i : i + batch]).to(DEVICE)
+            m = torch.from_numpy(M[i : i + batch]).to(DEVICE)
+            z = torch.clamp((f - mu) / sd, -CLIP_Z, CLIP_Z) * m[:, :, None]
+            emb = e.net.embed(torch.cat([z.reshape(z.shape[0], -1), m], dim=1))
+            lp_head = torch.log_softmax(e.net.head(emb), dim=1).cpu().numpy()
+            pl = self.lda.predict_proba(emb.cpu().numpy()[:, None, :])
+            lp = np.log(pl + 1e-12) + self.w * lp_head
+            lp -= lp.max(1, keepdims=True)
+            p = np.exp(lp)
+            out[i : i + batch] = p / p.sum(1, keepdims=True)
+        return out.reshape(*shape, e.K)
 
 
 def causal_smooth(probs: NDArray, trial: NDArray, n: int) -> NDArray:
