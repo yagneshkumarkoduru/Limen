@@ -10,7 +10,7 @@ for (( w=0; w<PAR; w++ )); do
   for (( i=w; i<${#SUBJ_ARR[@]}; i+=PAR )); do MINE+=("${SUBJ_ARR[$i]}"); done
   [ ${#MINE[@]} -eq 0 ] && continue
   python3 -m limen.faultbench.calib_curve run --dataset "$DS" --feats "$RUN_DATA" --work "$RUN_OUT/curve_$DS" \
-    --seeds $SEEDS --subjects "${MINE[@]}" --threads 1 > "$RUN_OUT/worker$w.log" 2>&1 &
+    --seeds $SEEDS --subjects "${MINE[@]}" --threads "${THREADS:-1}" > "$RUN_OUT/worker$w.log" 2>&1 &
   PIDS+=($!)
 done
 FAIL=0
