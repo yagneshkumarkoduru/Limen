@@ -15,11 +15,11 @@ T_CACHE=$(( $(date +%s) - T0 ))
 mkdir -p "$RUN_DATA/certguard" && tar xzf "$RUN_DATA/$CG_TGZ" -C "$RUN_DATA/certguard"
 CG_COMMIT=$(python3 -c "import tarfile; print(tarfile.open('$RUN_DATA/$CG_TGZ').pax_headers.get('comment', 'unknown'))")
 mkdir -p "$RUN_OUT/results"
-OUT="$RUN_OUT/results/faultbench_${DS}_encoder_k${K}.json"
+OUT="$RUN_OUT/results/faultbench_${DS}_encoder_k${K}${OUT_SUFFIX:-}.json"
 python3 "$RUN_DATA/certguard/experiments/run_faultbench.py" --limen-src "$PWD/src" --dataset "$DS" \
   --cache "$RUN_DATA/fbcache" --work "$RUN_OUT/fb_work" --out "$OUT" --seeds $SEEDS --shots 0 "$K" \
   --workers $(( NPROC / 2 )) --threads 2 --classifier encoder --adapt-configs "$CURVE" \
-  --plugin "$RUN_DATA/certguard/experiments/faultbench_plugin.py:main" --tag "encoder_k$K"
+  --plugin "$RUN_DATA/certguard/experiments/faultbench_plugin.py:${PLUGIN_FN:-main}" --tag "encoder_k$K${OUT_SUFFIX:-}"
 python3 - "$OUT" "$CODE_COMMIT" "$CG_COMMIT" <<'PY'
 import json, sys
 p, lc, cc = sys.argv[1:]

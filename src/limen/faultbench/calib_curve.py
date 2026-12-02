@@ -107,7 +107,16 @@ def _sources(store: Store, subjects: list[str]) -> list:
     return out
 
 
-def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, shots: list[int]) -> str:
+GRID_VARIANTS = {
+    "full": lambda: ADAPT_GRID,
+    # ablation: the same pipeline without any LDA-based calibration candidate (no within-subject LDA product of
+    # experts, no embedding LDA); everything else (encoder, inner selection, baselines, seeds) is identical
+    "no_lda": lambda: [c for c in ADAPT_GRID if c["kind"] not in ("ft_lda", "emb_lda")],
+}
+
+
+def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, shots: list[int],
+             grid: str = "full") -> str:
     spec = SPECS[dataset]
     dcfg = DATASET_CFG[dataset]
     cfg: TrainCfg = dcfg["cfg"]
@@ -127,7 +136,7 @@ def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, sho
     # ---------------- inner selection (training subjects only) ----------------
     pre_in = pretrain(_sources(store, inner_train), K, cfg, base_seed + 1, norm="subject")
     t_inner_pre = time.time() - t0
-    grids = {"calibrated": ADAPT_GRID, "within_mlp": WS_MLP_GRID, "within_lda": WS_LDA_GRID}
+    grids = {"calibrated": GRID_VARIANTS[grid](), "within_mlp": WS_MLP_GRID, "within_lda": WS_LDA_GRID}
     inner: dict = {str(k): {fam: {} for fam in grids} for k in kpos}
     for p in pseudo:
         d = store.get(p, 1)
@@ -188,7 +197,7 @@ def run_fold(dataset: str, store: Store, work: Path, target: str, seed: int, sho
         test[str(ses)] = res
     out = {"dataset": dataset, "test_subject": target, "seed": seed, "pseudo_targets": pseudo,
            "inner_train": inner_train, "selected": selected, "inner_scores": inner, "test": test,
-           "n_test_windows": int(_test_sel(d1, spec).sum()), "environment": _env(),
+           "adapt_grid_variant": grid, "n_test_windows": int(_test_sel(d1, spec).sum()), "environment": _env(),
            "time_s": {"inner_pretrain": round(t_inner_pre, 1), "inner_total": round(t_inner, 1),
                       "total": round(time.time() - t0, 1)}}
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -282,6 +291,8 @@ def main() -> int:
     ap.add_argument("--shots", type=int, nargs="+", default=[0, 1, 2, 3, 4, 5])
     ap.add_argument("--subjects", nargs="*", default=None)
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--grid", default="full", choices=sorted(GRID_VARIANTS),
+                    help="calibration candidate set; no_lda is the ablation without LDA-based candidates")
     args = ap.parse_args()
     work = Path(args.work)
     if args.threads:
@@ -291,7 +302,7 @@ def main() -> int:
         subjects = args.subjects or list(SPECS[args.dataset].subjects)
         for sd in args.seeds:
             for s in subjects:
-                print(run_fold(args.dataset, store, work, s, sd, args.shots), flush=True)
+                print(run_fold(args.dataset, store, work, s, sd, args.shots, args.grid), flush=True)
         return 0
     agg = aggregate(args.dataset, work)
     spec = SPECS[args.dataset]
@@ -314,7 +325,7 @@ def main() -> int:
             "target": TARGET,
         },
         "train_cfg": asdict(DATASET_CFG[args.dataset]["cfg"]),
-        "adapt_grid": ADAPT_GRID, "ws_mlp_grid": WS_MLP_GRID, "ws_lda_grid": WS_LDA_GRID,
+        "adapt_grid": GRID_VARIANTS[args.grid](), "adapt_grid_variant": args.grid, "ws_mlp_grid": WS_MLP_GRID, "ws_lda_grid": WS_LDA_GRID,
         "aggregation_environment": _env(),
         **agg,
     }
