@@ -1,0 +1,20 @@
+# Shared setup for the Limen calibration-curve cloud entries (sourced, LF endings).
+export PYTHONPATH="$PWD/src"
+export PYTHONUNBUFFERED=1
+python3 -c "import scipy, numpy, torch" 2>/dev/null || pip install --quiet --break-system-packages numpy scipy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+python3 -c "import scipy" 2>/dev/null || pip install --quiet scipy
+python3 -c "import sys, numpy, scipy, torch; print(sys.version.split()[0], numpy.__version__, scipy.__version__, torch.__version__, torch.cuda.is_available())"
+NPROC=$(nproc)
+
+fetch_grabmyo() {  # official PhysioNet open-data bucket (GRABMyo 1.1.0), sessions given as args
+  local t0=$(date +%s)
+  for s in "$@"; do
+    aws s3 sync "s3://physionet-open/grabmyo/1.1.0/Session$s/" "$RUN_DATA/grabmyo/Session$s/" --no-sign-request --only-show-errors
+  done
+  echo "grabmyo sessions $* fetched in $(( $(date +%s) - t0 ))s, $(du -sh "$RUN_DATA/grabmyo" | cut -f1)"
+}
+
+unpack_db5() {
+  tar xzf "$RUN_DATA/ninapro_db5.tgz" -C "$RUN_DATA"
+  DB5_ROOT="$RUN_DATA/ninapro_db5/extracted"
+}

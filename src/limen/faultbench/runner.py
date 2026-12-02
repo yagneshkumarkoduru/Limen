@@ -90,8 +90,16 @@ def _select_threshold(method, cal_streams: list[StreamSet]) -> int:
     return int(ok[np.argmin(avail[ok])])
 
 
+def _encoder_selected(path: str | None, test_subject: str, seed: int, k: int) -> dict:
+    """Calibration configuration chosen for this fold by the nested calibration-curve run."""
+    if path is None:
+        raise SystemExit("--classifier encoder needs --adapt-configs (a calibration-curve result JSON)")
+    sel = json.loads(Path(path).read_text())["selected_configs"][f"{test_subject}_seed{seed}"]
+    return sel[str(k)]["calibrated"]["config"]
+
+
 def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, shots: list[int],
-             plugin: str | None, threads: int) -> str:
+             plugin: str | None, threads: int, classifier: str = "mlp", adapt_configs: str | None = None) -> str:
     import torch
 
     from .model import MaskedMLPClassifier
@@ -118,6 +126,9 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
     fit_feat = np.concatenate(fit_feat)
     fit_label = np.concatenate(fit_label).astype(np.int64)
     C, F = fit_feat.shape[1], fit_feat.shape[2]
+    if classifier == "encoder":
+        return _run_fold_encoder(dataset, cache_p, out_path, test_subject, seed, shots, plugin, fit_subj, cal_subj,
+                                 fold_index, adapt_configs, t0)
     model = MaskedMLPClassifier(C, F, spec.n_classes, seed=seed * 1000 + fold_index)
     # the trained base model is cached outside the repository so runs that
     # differ only in their method list reuse the identical classifier
@@ -134,6 +145,26 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
         torch.save({"net": model.net.state_dict(), "mu": model.mu, "sd": model.sd}, tmp)
         os.replace(tmp, model_path)
 
+    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj,
+                           lambda k, td: _mlp_shot(model, spec, td, k, fit_feat, fit_label), lambda m, st: m)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps({"dataset": dataset, "test_subject": test_subject, "seed": seed,
+                                    "info": info, "rows": rows}))
+    return f"{out_path.name} {time.time() - t0:.0f}s"
+
+
+def _mlp_shot(model, spec, td: dict, k: int, fit_feat, fit_label):
+    if k == 0:
+        return model
+    sel = np.isin(td["clean_rep"], spec.shot_reps[:k])
+    return model.finetune(td["clean_feat"][sel], td["clean_label"][sel].astype(np.int64), fit_feat, fit_label)
+
+
+def _evaluate(dataset: str, cache_p: Path, test_subject: str, seed: int, shots: list[int], plugin: str | None,
+              cal_subj: list[str], fit_subj: list[str], get_model, view) -> tuple[list, dict]:
+    """Score every method on the test subject; get_model(k, td) gives the classifier for shot level k and
+    view(model, stream) the classifier used on a calibration subject's stream."""
+    spec = SPECS[dataset]
     cal_streams = [_cal_stream(_load(cache_p, dataset, s)) for s in cal_subj]
     td = _load(cache_p, dataset, test_subject)
     test = StreamSet(
@@ -143,12 +174,13 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
         extra={"conditions": condition_list()},
     )
     conds = condition_list()
+    C = test.feat.shape[2]
     rows = []
     info = {"cal_subjects": cal_subj, "fit_subjects": fit_subj, "shots": {}}
     for k in shots:
+        m_k = get_model(k, td)
         if k > 0:
             sel = np.isin(td["clean_rep"], spec.shot_reps[:k])
-            m_k = model.finetune(td["clean_feat"][sel], td["clean_label"][sel].astype(np.int64), fit_feat, fit_label)
             shot_stream = StreamSet(
                 probs=m_k.predict_proba(td["clean_feat"][sel][None]), feat=td["clean_feat"][sel][None],
                 qual=td["clean_qual"][sel][None], wq=td["clean_wq"][sel][None],
@@ -156,10 +188,10 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
                 t_end=td["clean_t_end"][sel], post=np.zeros((1, int(sel.sum())), bool),
                 fmask=np.zeros((1, int(sel.sum()), C), bool), model=m_k)
         else:
-            m_k, shot_stream = model, None
+            shot_stream = None
         for st in cal_streams + [test]:
-            st.probs = m_k.predict_proba(st.feat)
-            st.model = m_k
+            st.model = m_k if st is test else view(m_k, st)
+            st.probs = st.model.predict_proba(st.feat)
             st.extra.pop("_routed_cache", None)  # routed outputs depend on the shot's classifier
         cal_acc = float(np.mean(np.concatenate([st.correct()[0] for st in cal_streams])))
         test_acc = [float(np.mean(test.correct()[ci][test.post[ci]])) for ci in range(len(conds))]
@@ -199,6 +231,46 @@ def run_fold(dataset: str, cache: str, work: str, test_subject: str, seed: int, 
                     "curve_U": [float(x) for x in np.interp(CURVE_POINTS, A_GRID, U)],
                 }
                 rows.append(row)
+    return rows, info
+
+
+def _run_fold_encoder(dataset, cache_p, out_path, test_subject, seed, shots, plugin, fit_subj, cal_subj, fold_index,
+                      adapt_configs, t0) -> str:
+    """FaultBench fold with the cross-subject encoder (pretrained on FIT subjects, per-subject normalization)
+    calibrated with the configuration the nested calibration-curve run selected for this fold."""
+    from .calib_curve import DATASET_CFG
+    from .encoder import adapt, pretrain, subject_stats
+
+    spec = SPECS[dataset]
+    cfg = DATASET_CFG[dataset]["cfg"]
+    sources = []
+    for s in fit_subj:
+        d = _load(cache_p, dataset, s)
+        sources.append((d["clean_feat"], d["clean_label"].astype(np.int64)))
+    base_seed = seed * 1000 + fold_index
+    pre = pretrain(sources, spec.n_classes, cfg, base_seed + 2, norm="subject")
+    pre_g = pretrain(sources, spec.n_classes, cfg, base_seed + 2, norm="global") if 0 in shots else None
+    del sources
+    norm_cache: dict = {}
+
+    def get_model(k, td):
+        if k == 0:
+            return pre_g
+        sel = np.isin(td["clean_rep"], spec.shot_reps[:k])
+        ac = _encoder_selected(adapt_configs, test_subject, seed, k)
+        return adapt(pre, td["clean_feat"][sel], td["clean_label"][sel].astype(np.int64), ac, base_seed + 17 * k + 3)
+
+    def view(m, st):
+        if m.norm == "global":
+            return m
+        key = id(st)
+        if key not in norm_cache:
+            norm_cache[key] = subject_stats(st.feat[0])  # the calibration subject's own clean windows
+        return m.for_subject(*norm_cache[key])
+
+    rows, info = _evaluate(dataset, cache_p, test_subject, seed, shots, plugin, cal_subj, fit_subj, get_model, view)
+    info["classifier"] = "encoder"
+    info["adapt_configs"] = {str(k): _encoder_selected(adapt_configs, test_subject, seed, k) for k in shots if k > 0}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"dataset": dataset, "test_subject": test_subject, "seed": seed,
                                     "info": info, "rows": rows}))
@@ -317,12 +389,17 @@ def main() -> int:
     ap.add_argument("--plugin", default=None,
                     help="'full' (default methods with ablations), 'main', or file.py:function returning the method list")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--classifier", default="mlp", choices=["mlp", "encoder"],
+                    help="mlp: masked MLP on the base features; encoder: cross-subject encoder (needs a --rich cache)")
+    ap.add_argument("--adapt-configs", default=None,
+                    help="calibration-curve result JSON whose per-fold selected configurations the encoder uses")
     args = ap.parse_args()
     spec = SPECS[args.dataset]
     subjects = args.subjects or list(spec.subjects)
     work = Path(args.work) / (args.tag or "default")
     t0 = time.time()
-    jobs = [(args.dataset, args.cache, str(work), s, sd, args.shots, args.plugin, args.threads)
+    jobs = [(args.dataset, args.cache, str(work), s, sd, args.shots, args.plugin, args.threads, args.classifier,
+             args.adapt_configs)
             for sd in args.seeds for s in subjects]
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         for msg in ex.map(run_fold, *zip(*jobs)):
