@@ -3,6 +3,10 @@
 # Feature files come from the first pilot run via --data-prefix ".../out/feats/<DS>" (lands in $RUN_DATA/<DS>).
 source cloud/common.sh
 T0=$(date +%s)
+# resume after a spot interruption: folds already written by earlier runs (same fold code) are skipped
+for p in ${RESUME_PREFIXES:-}; do
+  aws s3 sync "s3://esfa-shd-runs-969739653654/$p" "$RUN_OUT/curve_$DS/folds" --only-show-errors || true
+done
 read -r -a SUBJ_ARR <<< "$SUBJECTS"
 PIDS=()
 for (( w=0; w<PAR; w++ )); do
