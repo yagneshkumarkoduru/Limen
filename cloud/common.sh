@@ -2,8 +2,11 @@
 export PYTHONPATH="$PWD/src"
 export PYTHONUNBUFFERED=1
 if ! python3 -c "import scipy, numpy, torch" 2>/dev/null; then
-  command -v pip >/dev/null 2>&1 || { apt-get update -y >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip >/dev/null; }
-  pip install --quiet --break-system-packages numpy scipy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+  # plain Ubuntu image: a venv avoids clashing with Debian-managed packages (typing_extensions)
+  apt-get update -y >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-pip >/dev/null
+  python3 -m venv /opt/venv
+  . /opt/venv/bin/activate
+  pip install --quiet numpy scipy torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
 fi
 python3 -c "import scipy" 2>/dev/null || pip install --quiet scipy
 python3 -c "import sys, numpy, scipy, torch; print(sys.version.split()[0], numpy.__version__, scipy.__version__, torch.__version__, torch.cuda.is_available())"
