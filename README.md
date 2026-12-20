@@ -219,3 +219,10 @@ On hardware, running the full classification pipeline every 1 ms is too
 expensive for the safety tick but 20 ms (50 Hz) is acceptable for intent
 decisions. The scheduler keeps safety mandatory at 1 kHz while inference
 fires only when a new signal event warrants it.
+
+## License
+
+Limen is released under the [Apache License 2.0](LICENSE). See
+[CONTRIBUTING.md](CONTRIBUTING.md) to contribute and [SECURITY.md](SECURITY.md)
+to report a vulnerability. If you use it in your work, please cite it using
+[CITATION.cff](CITATION.cff).
