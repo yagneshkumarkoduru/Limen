@@ -34,7 +34,7 @@ Limen envelopes (ours as a combination; the components have prior art):
   Fraser et al., IEEE TIM 63(12), 2014 (one-class EMG quality); and
   ModDrop (Neverova et al., TPAMI 2016) for training one network that runs
   on any channel subset. Closest recent work: QA-CMIF (Tao et al., 2026,
-  arXiv 2611.20124), per-channel reliability gating with repair.
+  arXiv 2611.20124), per-channel sEMG reliability gating with latent repair from an inertial stream and the reliable channels (sEMG + IMU, within subject).
 - ``limen_v2+xpred``: adds the cross-channel consensus detector (see
   :func:`xpred_fit`): a channel is flagged when its log-amplitude features
   disagree with the median of the predictions from every other channel.
