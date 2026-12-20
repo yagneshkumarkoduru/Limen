@@ -1,8 +1,8 @@
 # Limen Evidence Record
 
 Maintained by: Koduru Yagnesh Kumar
-Updated: 2026-09-12
-Status: Software simulation stage. No hardware runs yet.
+Updated: 2026-12-21
+Status: software simulation and offline replay of public datasets. No hardware runs.
 
 This file documents every number used in project descriptions and README
 claims. No claim appears in public without a source entry here.
@@ -41,8 +41,9 @@ End-to-end latency (classical-lda, clean): p50 0.3242 ms, p95 0.82 ms, p99 1.177
 Fault schedule: channel 1 dropout at 3.0 s, motion artifact at 4.5 s
 (amplitude 8x nominal), burst duration 250 ms.
 
-SAFE_HALT events confirm the envelope correctly detects and responds to
-injected degradation. Research gate status: PASS.
+The envelope enters SAFE_HALT on the injected degradation. This is a synthetic
+mechanism check (clean accuracy 1.0000 on separable synthetic data), not evidence of
+real-world safety; the real-data evaluation is section 7b.
 
 ### Interpretation limits
 
@@ -140,10 +141,10 @@ Model CRC32: 0x5D9CA66A (verified at runtime before running vectors)
 | Sequence (golden_sequence, stateful supervisor) | 9 | PASS |
 | Trace ring buffer wrap and CRC8 validation | 3 | PASS |
 
-The C fixed-point pipeline (features -> SQG -> inference -> supervisor) reproduces
-the Python simulation output exactly on 18 independent windows and 9 stateful
-sequence windows. This confirms behavioral parity between the Python reference
-and the C firmware implementation.
+The C fixed-point pipeline (features -> SQG -> inference -> supervisor) matches
+the committed golden vectors on 18 independent windows and 9 stateful sequence
+windows. Because the exporter that produced the vectors is not in this repository,
+this shows agreement with those vectors, not a regenerable end-to-end parity test.
 
 ---
 
@@ -215,7 +216,7 @@ different representation - documented as an open research problem.
 
 ---
 
-## 7b. FaultBench and the few-shot calibration curve (NinaPro DB5, GRABMyo)
+## 7b. FaultBench and the few-shot calibration curve (NinaPro DB5, GRABMyo, Hyser PR, UCI DB1)
 
 ### 7b.1 DB5 FaultBench, masked MLP (PARTIAL, MEASURED)
 
@@ -234,66 +235,104 @@ test repetition 6, 250 ms windows every 100 ms, classifier = masked MLP on
 | 1 | 0.551 | 0.550 |
 | 5 | 0.638 | 0.636 |
 
-### 7b.2 Calibration curve with a cross-subject encoder (IN PROGRESS)
+### 7b.2 Calibration curve with a cross-subject encoder (MEASURED, complete)
 
-Code: `src/limen/faultbench/richfeat.py` (multi-scale causal features: the
-250 ms decision window plus the last 1 s of signal, 14 features per channel
-and scale), `encoder.py` (MLP encoder pretrained across subjects with
-per-subject normalization, gain / channel-mask / armband-rotation
-augmentation; calibration by re-normalization, prototypes, fine-tuning, a
-product of experts with a within-subject shrinkage LDA, or an LDA on the
-embedding; within-subject baselines: the same MLP from scratch and a
-shrinkage LDA on the same k repetitions), `calib_curve.py` (nested LOSO:
-per outer fold, calibration settings and baseline settings are chosen per k
-on pseudo-target TRAINING subjects only; the held-out person's test
-repetitions are read once per k and method), `calib_features.py`.
-Tests: `tests/test_calib_curve.py` (causality of the features, nested-protocol
-read count, FaultBench encoder path end to end).
+Code: `src/limen/faultbench/richfeat.py` (multi-scale causal features: the 250 ms decision window plus the
+last 1 s, 14 features per channel and scale), `encoder.py` (MLP encoder pretrained across subjects with
+per-subject normalization, gain / channel-mask / armband-rotation augmentation; calibration by
+re-normalization, prototypes, fine-tuning, a product of experts with a within-subject shrinkage LDA, or an
+LDA on the embedding; within-subject baselines: the same MLP from scratch and a shrinkage LDA on the same k
+repetitions), `calib_curve.py` (nested LOSO: per outer fold, every setting is chosen per k on pseudo-target
+TRAINING subjects only; the held-out person's test repetitions are read once per k and method). Tests:
+`tests/test_calib_curve.py`.
 
-Protocol notes:
-- Zero-shot is reported two ways: strict (global-normalization encoder, no
-  data from the person) and label-free (repetitions 1-5 of the person,
-  without labels, used only for feature standardization).
-- After the first pilot fold (DB5 s1, seed 0) the candidate set was extended
-  with the LDA product-of-experts and embedding-LDA candidates, because the
-  INNER (training-subject) scores showed the within-subject LDA competitive
-  at k >= 3 (also seen in the GRABMyo pilot fold's inner scores). Candidates
-  are still chosen per fold by inner validation only. Pilot fold results are
-  not part of the reported numbers; every reported fold was recomputed at
-  commit 43c9277 or later with the same fold code.
-- GRABMyo: pretraining uses sessions 1-3 of the training subjects; the
-  person is calibrated with session-1 repetitions and scored on session-1
-  repetitions 6-7 (within day) and on sessions 2 and 3 (cross-day).
+Protocol notes: zero-shot is reported strict (global-normalization encoder, no data from the person) and
+label-free (the person's repetitions 1-5 without labels, used only for standardization). After the first
+pilot fold the candidate set was extended with the LDA product-of-experts and embedding-LDA candidates
+because the INNER scores showed the within-subject LDA competitive; pilot folds are not reported. GRABMyo:
+pretraining on sessions 1-3 of the training subjects, calibration and test on session 1, sessions 2 and 3
+are cross-day tests. Hyser PR: 64 of 256 channels, dynamic 1 s trials, 4 calibration repetitions (k = 5
+equals k = 4), day 2 is the cross-day test.
 
-AWS runs (us-east-1; spot prices from `describe-spot-price-history` at
-launch, on-demand g4dn.xlarge 0.526 USD/h list price):
+Window accuracy on the new user's held-out repetitions, same day (mean +/- std over seeds; in brackets the
+share of subjects at or above 80%):
 
-| Run ID | Purpose | Instance | Price/h | Outcome |
-|---|---|---|---|---|
-| 20261202-051917-limen-calib | pilot: features DB5 + GRABMyo sessions 1-3 | g4dn.xlarge spot | 0.2031 | features built and synced (DB5 3-5 s per subject, GRABMyo 32-38 s per subject-session with 4 workers); spot interruption before the fold timing |
-| 20261202-054920-limen-calib | pilot 2: fold timing | g4dn.xlarge on-demand | 0.526 | DB5 fold 362 s, GRABMyo fold 588 s (T4, 13 candidates) |
-| 20261202-060739-limen-calib | DB5 batch, 10 subjects x 5 seeds | g4dn.xlarge on-demand | 0.526 | running (about 4.2 min per fold, 3 processes) |
-| 20261202-060948-limen-calib | GRABMyo seed 0 on CPU | c7a.8xlarge spot | 0.5266 | failed at setup: pip could not replace Debian typing_extensions (fixed with a venv, e46c7f2) |
-| 20261202-061259-limen-calib | GRABMyo seed 0 on CPU | c7a.8xlarge spot | 0.5266 | stopped after 95 min with no fold (BLAS oversubscription likely; thread caps added); replaced by a GPU shard |
-| 20261202-072307-limen-calib | GRABMyo seed 1 | g4dn.xlarge spot | 0.2021 | spot-interrupted one minute after boot |
-| 20261202-072334-limen-calib | GRABMyo seed 2 | g4dn.xlarge spot | 0.2021 | running (about 7.4 min per fold, 3 processes) |
-| 20261202-073456-limen-calib | GRABMyo seed 1 | g4dn.xlarge spot | 0.2021 | running |
-| 20261202-074731-limen-calib | GRABMyo seed 0 | g4dn.xlarge spot | 0.2021 | running |
+| Dataset (classes, seeds) | zero-shot strict / label-free | k = 1 | k = 2 | k = 3 | k = 5 (Hyser k = 4) | within-subject LDA at k = 5 (4) | smallest k reaching 80% |
+|---|---|---|---|---|---|---|---|
+| NinaPro DB5 (18, 5) `results/calib_curve_db5.json` | 0.507 / 0.540 | 0.600 (0.00) | 0.687 (0.00) | 0.733 (0.00) | 0.777 +/- 0.003 (0.20) | 0.747 | none |
+| GRABMyo (17, 3) `results/calib_curve_grabmyo.json` | 0.678 / 0.762 | 0.831 (0.70) | 0.871 (0.86) | 0.902 (0.88) | 0.933 +/- 0.001 (0.88) | 0.931 | 1 |
+| Hyser PR (34, 3) `results/calib_curve_hyser.json` | 0.395 / 0.474 | 0.642 (0.00) | 0.785 (0.60) | 0.845 (0.75) | 0.895 +/- 0.000 (0.95) | 0.889 | 3 |
+| UCI DB1 (6, 5) `results/calib_curve_uci.json` | 0.303 / 0.329 | 0.636 (0.20) | 0.737 (0.40) | 0.776 (0.40) | 0.796 +/- 0.004 (0.40) | 0.799 | none |
 
-Estimated spend for these runs: about 7 USD (pilots 0.26, DB5 batch about
-2.0, CPU attempts 0.87, GRABMyo GPU shards about 3.6). Actual spend and the
-curve numbers are added when the runs end. GPU spot capacity in the default
-subnet was repeatedly unavailable and the account's on-demand G-instance
-vCPU quota (64) was full, which forced the CPU attempt.
+- Owner target "at least 80% on people the model was not trained on": met on GRABMyo with one calibration
+  repetition (0.831) and on Hyser with three (0.845); NOT met on DB5 (0.777 at k = 5) or UCI (0.796); never
+  met at zero calibration on any dataset (best: GRABMyo label-free 0.762).
+- Gain over the stronger within-subject baseline (always the LDA): DB5 +3.0 to +4.8 points for k = 1-5
+  (10/10 subjects at k >= 2); GRABMyo +3.4 at k = 1 but only +0.2 to +0.6 for k >= 2; Hyser +0.7 to +1.8;
+  UCI -3.1 to +0.1 (no gain).
+- NEGATIVE (ablation, `results/calib_curve_{db5,hyser,uci}_no_lda.json`, grid `no_lda`, 3 / 3 / 2 seeds):
+  without the two LDA-based calibration candidates the encoder loses to the within-subject LDA for
+  k >= 3 on DB5 (0.723 vs 0.747 at k = 5) and for k >= 2 on Hyser (0.832 vs 0.888 at k = 4) and UCI. The
+  encoder's edge at k >= 2 therefore comes from combining it with a within-subject LDA, not from the
+  encoder alone.
+- NEGATIVE (cross-day): calibration on day 1 does not carry to Hyser day 2 (0.385 at k = 4, below the
+  label-free zero-shot on day 2, 0.498). On GRABMyo days 2 and 3 the calibrated encoder reaches 0.858 /
+  0.823 at k = 5, and a within-subject MLP re-normalized with that day's unlabeled repetitions does better
+  (0.871 / 0.839).
+- Context only (different class sets and windows, not a like-for-like comparison): EMGBench (Yang et al.,
+  NeurIPS 2024 D&B) reports DB5 LOSO 41.3% (raw input; 42.1% best model) on 10 gestures with 250 ms windows
+  and 48.4% / 69.7% after fine-tuning on 5% / 20% of the new subject's data; Hyser LOSO 61.8% (best model,
+  10 gestures, 256 channels). Our DB5 numbers are on 18 classes, Hyser on 34 classes and 64 channels.
 
-Remaining: aggregate the folds into `results/calib_curve_db5.json` and
-`results/calib_curve_grabmyo.json`, pick k (smallest k reaching 80%, else
-k = 5), then the FaultBench safety re-run with the calibrated encoder
-(`cloud/entry_safety_<dataset>.sh`, Limen gate and CertGuard rows in one run).
+### 7b.3 FaultBench with the calibrated encoder (MEASURED, DB5, 3 seeds)
 
----
+Runs 20261202-110941 (`results/faultbench_db5_encoder_k5.json`), 20261202-115053
+(`..._ablations.json`) and 20261202-120847 (`..._xpred.json`); thresholds from calibration subjects calibrated
+like the test subject. Clean accuracy 0.422 (k = 0) / 0.765 (k = 5). All-fault AURC (15 conditions):
 
-## 8. What is NOT yet demonstrated
+| Method | k = 0 | k = 5 |
+|---|---|---|
+| MSP / LAC / APS | 0.578 / 0.559 / 0.566 | 0.525 / 0.525 / 0.525 |
+| gate + vote (Shinde et al. 2026) | 0.599 | 0.572 |
+| Limen v2 (fault-aware envelope) | 0.489 | 0.303 |
+| Limen v2 without detector / without routing | 0.569 / 0.582 | 0.538 / 0.549 |
+| Limen v2 + cross-channel consensus detector (xpred) | 0.540 | 0.373 |
+
+- All of Limen v2's fault gain comes from the per-channel detector and routing, whose ideas are prior art
+  (Huang et al. 2010; Zhang and Huang 2015; Fraser et al. 2014; ModDrop); see `methods.py` and section 8.
+- NEGATIVE: the cross-channel consensus detector is worse than Limen v2 on every fault family, including gain
+  drift. Own-baseline deviation (0.497), rail masking (0.498), a dispersion gate (0.499) and fast halt
+  (0.530) also hurt at k = 0.
+- `results/faultbench_db5_encoder_k5_insample_cal.json` (run 20261202-105851) is SUPERSEDED: thresholds were
+  chosen on in-sample calibration windows (cal accuracy 0.94 vs test 0.77), cutting deployed availability.
+- The GRABMyo safety run (`cloud/entry_safety_grabmyo.sh`) was never launched. Not established.
+
+### 7b.4 AWS spend (MODEL, from the run ledger)
+
+`tools/spend_from_ledger.py` over `research/ledger/` (price at launch, start to first terminal event;
+`results/spend_ledger.json`): 23 instances, 35.9 instance-hours, about **USD 26.5**. The largest item is the
+Hyser run 20261202-122819 (c7a.8xlarge on-demand at the 1.64 USD/h list price, 10 h until the hard stop,
+about USD 16.4); the GPU calibration shards cost about USD 9; the CPU attempt 20261202-061259 about USD 0.8
+(stopped after 95 minutes without a fold). Run prefixes without a launch record (refused requests) cost
+nothing. Nothing is running.
+
+### 7b.5 Joint paper
+
+The FaultBench results with the CertGuard selector and online controllers are written up with this
+repository's decoder results in the CertGuard repository, `paper/main.tex` (branch
+`research/certguard-faultbench`).
+
+## 8. Contribution and prior art
+
+| Component | Status | Prior art |
+|---|---|---|
+| Confidence x reliability envelope with tiers and hard supervisor | not novel | Scheme et al. 2013; Robertson et al. 2019; Simon et al. 2011 |
+| Fault detector + routing (Limen v2) | borrowed ideas, own implementation | Huang et al. 2010; Zhang and Huang 2015; Fraser et al. 2014; ModDrop 2016; closest recent QA-CMIF 2026 (sEMG + inertial) |
+| Cross-subject encoder with k-shot calibration | not novel (transfer / few-shot learning; Cote-Allard et al. 2019, FS-HGR 2021) | edge over within-subject LDA rests on LDA candidates (7b.2) |
+| FaultBench (LOSO unsafe actuation vs availability under 8 fault families) | own benchmark, the most defensible element | fault injection in Huang 2010, Zhang and Huang 2015, McCool 2014 |
+| Profile compiler, eventized scheduler, fixed-point C and RTL mirrors | engineering | |
+
+## 9. What is NOT yet demonstrated
 
 - Embedded timing on any MCU hardware (Cortex-M class or otherwise)
 - Physical actuator trials (real motor or joint)

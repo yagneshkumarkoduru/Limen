@@ -4,19 +4,31 @@ Threshold-gated safety architecture for confidence-coupled embedded control.
 
 ## What it is
 
-Limen is a research project studying how to make intent-driven physical
-controllers safer when their underlying sensor signals are noisy or
-degraded. The core problem: a machine learning classifier that translates
-biosignals (EMG, IMU) into control commands produces a confidence score
-alongside its prediction. Most embedded control systems ignore that
-confidence score at the actuation stage. Limen builds a framework where
-the confidence score and an independent estimate of signal quality jointly
-determine how much authority the actuator is given - in real time, per
-decision window, at 50 Hz.
+Limen is a research project on making intent-driven controllers safer when their biosignal inputs are
+noisy or degraded. A classifier that maps sEMG to intent produces a confidence score; confidence-based
+rejection and decision-dependent velocity ramps are established in myoelectric control (Scheme et al.,
+IEEE TBME 2013; Robertson et al., IEEE JBHI 2019; Simon et al., IEEE TBME 2011). Limen combines that
+confidence with an independent signal-reliability estimate to set actuator authority per decision window,
+and provides two research artifacts:
 
-The name comes from the Latin word for threshold - specifically, the
-confidence threshold that separates safe from constrained from halted
-operation.
+- **FaultBench**: a leave-one-subject-out benchmark of unsafe actuation (authority granted and intent
+  wrong) against availability under injected electrode faults, on NinaPro DB5, GRABMyo and UCI DB1.
+- **A cross-subject sEMG decoder** with nested k-shot calibration, evaluated on four public datasets.
+
+Headline results (MEASURED; full records in `EVIDENCE.md` section 7b):
+
+| Result | Value |
+|---|---|
+| New-user accuracy, nested LOSO, after k calibration repetitions | GRABMyo 0.831 at k = 1 (17 classes, 43 subjects, 3 seeds); Hyser PR 0.845 at k = 3 (34 classes, 20 subjects); NinaPro DB5 0.777 at k = 5 (18 classes, 10 subjects, 5 seeds); UCI DB1 0.796 at k = 5 |
+| 80% on unseen people | met on GRABMyo (k = 1) and Hyser (k = 3); not met on DB5 or UCI; not met at zero calibration anywhere (best 0.762) |
+| Edge over a within-subject LDA trained on the same repetitions | +3.0 to +4.8 points on DB5; +0.2 to +0.8 on GRABMyo and Hyser for k >= 2; none on UCI. Without the LDA-based calibration candidates the encoder loses to the LDA for k >= 3 (negative) |
+| FaultBench, DB5, calibrated encoder at k = 5, all-fault AURC | fault-aware envelope (Limen v2) 0.303 vs 0.525 for MSP, LAC and APS; the gain comes from channel detection and routing, whose ideas are prior art |
+
+The joint paper with the sibling project CertGuard (selector and online risk controllers on FaultBench)
+is in the CertGuard repository, `paper/main.tex`. Contribution and prior-art statement: `EVIDENCE.md`
+section 8.
+
+The name comes from the Latin word for threshold.
 
 ## Three interconnected components
 
@@ -90,15 +102,14 @@ is included with honest limitations stated.
 | End-to-end latency, clean synthetic | Workstation measurement | p95 0.82 ms |
 | Profile compiler generates deterministic artifacts | Unit test | Yes - test_profile_compiler.py |
 | Scheduler fires safety ticks continuously regardless of inference events | Unit test | Yes - test_scheduler.py |
-| C firmware reproduces Python pipeline outputs exactly | Host conformance | 30/30 golden vectors - limen_conformance.exe |
+| C firmware matches the committed golden vectors (exporter not in this repository) | Host conformance | 30/30 golden vectors - limen_conformance.exe |
 | Python test suite | Unit test | 39 tests pass |
 | Real-dataset accuracy, within-subject | UCI sEMG DB1, trial-disjoint | 0.7797 clean (rf-rich) |
-| Real-dataset accuracy, cross-subject (LOSO) | UCI sEMG DB1, 5 folds | 0.23-0.28 across models |
+| Real-dataset accuracy, cross-subject (LOSO), early feature pipeline | UCI sEMG DB1, 5 folds | 0.23-0.28 across models (superseded by the calibrated encoder, EVIDENCE 7b.2) |
 
-**Honest limitation:** cross-subject (leave-one-subject-out) accuracy on
-real sEMG data is near chance level for all evaluated models (6 classes,
-chance = 0.1667). The safety envelope mechanism is demonstrated; the
-underlying classifier does not yet generalize across subjects.
+**Limitation:** zero-calibration cross-subject accuracy stays well below 80% on every dataset; with
+one to three calibration repetitions it exceeds 80% on GRABMyo and Hyser but not on DB5 or the
+two-channel UCI set (EVIDENCE 7b.2).
 
 **Not yet demonstrated:** embedded timing on MCU hardware, physical actuator
 trials, power measurement on target silicon.
@@ -194,7 +205,8 @@ the confidence computation, acting as an independent reliability modifier.
 Embedded MCU targets (Cortex-M class) typically lack an FPU or have a slow
 one. The fixed-point C implementation is a direct translation of the Python
 reference using Q8 and permille arithmetic. The golden vector conformance
-test verifies bit-exact agreement between the two implementations.
+test checks bit-exact agreement with vectors exported from the Python fixed-point reference
+(the exporter is not part of this repository).
 
 **Why a profile compiler?**
 Hardware integration typically requires the same constants defined separately
