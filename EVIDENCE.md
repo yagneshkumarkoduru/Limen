@@ -267,6 +267,10 @@ share of subjects at or above 80%):
 - Owner target "at least 80% on people the model was not trained on": met on GRABMyo with one calibration
   repetition (0.831) and on Hyser with three (0.845); NOT met on DB5 (0.777 at k = 5) or UCI (0.796); never
   met at zero calibration on any dataset (best: GRABMyo label-free 0.762).
+- Calibration repetitions to reach 80% mean accuracy (X-factor check, 2026-12-21): GRABMyo 1 for the
+  calibrated encoder vs 2 for the within-subject LDA (0.797 at k = 1; 70% vs 51% of subjects at or above
+  80% at k = 1); Hyser 3 for both; DB5 and UCI never. One repetition saved on one dataset: a small advantage.
+  The larger calibration-cost advantage is on the safety side, under faults (CertGuard EVIDENCE E31).
 - Gain over the stronger within-subject baseline (always the LDA): DB5 +3.0 to +4.8 points for k = 1-5
   (10/10 subjects at k >= 2); GRABMyo +3.4 at k = 1 but only +0.2 to +0.6 for k >= 2; Hyser +0.7 to +1.8;
   UCI -3.1 to +0.1 (no gain).
